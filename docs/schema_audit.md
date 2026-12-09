@@ -38,20 +38,28 @@ DuckDB nhận diện các cột theo đúng thứ tự dưới đây. Cả 7 fil
 
 ### Doanh số và file dự báo
 
-- `train.csv` thiếu 4 ngày trên lưới lịch, đều là 25/12 các năm 2013, 2014, 2015 và 2016. Có **939.130** dòng `sales = 0`, **0** dòng `sales < 0` và **0** dòng `sales` trống.
-- `test.csv` có **16 ngày liên tiếp** ngay sau ngày cuối của train. Số dòng khớp `16 × 54 × 33 = 28.512`.
-- `sample_submission.csv` có hai cột `id`, `sales` đúng thứ tự, cùng 28.512 dòng với test và **0 ID lệch theo vị trí**. Ba file train, test và mẫu nộp đều có **0 ID trống** và **0 dòng lặp ID** khi kiểm tra riêng từng file.
+- `train.csv` thiếu **4 ngày**, đều là 25/12 từ 2013 đến 2016. **DE-04** bổ sung các ngày này vào lưới lịch và đánh dấu `is_missing_day`.
+- Có **939.130** dòng doanh số bằng 0, **0** dòng âm và **0** dòng trống. **DE-04** giữ nguyên các dòng doanh số bằng 0.
+- `test.csv` có đủ **16 ngày liên tiếp** sau train, với `16 × 54 × 33 = 28.512` dòng. Mẫu nộp có hai cột `id`, `sales` đúng thứ tự và khớp ID từng dòng với test. ID trong từng file train, test và mẫu nộp đều đầy đủ và duy nhất. Có thể dùng trực tiếp.
 
 ### Cửa hàng và ngày lễ
 
-- Có **54 cửa hàng duy nhất**, loại A, B, C, D, E và cụm từ 1 đến 17.
-- Có **22 thành phố** gồm Ambato, Babahoyo, Cayambe, Cuenca, Daule, El Carmen, Esmeraldas, Guaranda, Guayaquil, Ibarra, Latacunga, Libertad, Loja, Machala, Manta, Playas, Puyo, Quevedo, Quito, Riobamba, Salinas và Santo Domingo.
-- Có **16 tỉnh** gồm Azuay, Bolivar, Chimborazo, Cotopaxi, El Oro, Esmeraldas, Guayas, Imbabura, Loja, Los Rios, Manabi, Pastaza, Pichincha, Santa Elena, Santo Domingo de los Tsachilas và Tungurahua.
-- Có **19/19** tên lễ `Local` khớp nguyên văn với `city` và **4/4** tên `Regional` khớp nguyên văn với `state`. Phạm vi `National` có tên `Ecuador`. Có **0 tên địa phương lệch** cần ánh xạ riêng.
-- Có **12** dòng `transferred=True`, **12** dòng `Transfer`, **5** dòng `Work Day` và **56** dòng `Event`.
-- DE-05 cần lưu ý 7 nhóm có hai sự kiện cùng ngày và cùng phạm vi. `National / Ecuador` có các ngày 2012-12-24, 2012-12-31, 2014-12-26, 2016-05-01, 2016-05-07, 2016-05-08. `Local / Guayaquil` có ngày 2016-07-24.
+- Có **54 cửa hàng** tại **22 thành phố** và **16 tỉnh**, với loại A đến E và cụm 1 đến 17. **DE-06** chuẩn hóa tên cột loại và cụm cửa hàng.
+- Tên địa phương (`locale_name`) khớp đủ **19/19** `Local` với `city` và **4/4** `Regional` với `state`. `National` áp dụng trên toàn Ecuador. **DE-05** dùng các tên này để gắn ngày lễ cho cửa hàng.
+- Có **12** dòng `transferred=True`, **12** dòng `Transfer`, **5** dòng `Work Day` và **56** dòng `Event`. **DE-05** bỏ các dòng đánh dấu dời ngày, giữ ngày nghỉ đã dời (`Transfer`) và tách cờ ngày làm bù với cờ sự kiện.
+- Có **7 nhóm** gồm hai sự kiện cùng ngày, cùng phạm vi và cùng tên địa phương. **DE-05** gộp các cờ ngày lễ về một dòng mỗi cặp `(ngày, cửa hàng)` để tránh nhân dòng khi ghép bảng.
+
+<details>
+<summary>Danh sách địa phương và 7 nhóm sự kiện để kiểm chéo</summary>
+
+- **Thành phố.** Ambato, Babahoyo, Cayambe, Cuenca, Daule, El Carmen, Esmeraldas, Guaranda, Guayaquil, Ibarra, Latacunga, Libertad, Loja, Machala, Manta, Playas, Puyo, Quevedo, Quito, Riobamba, Salinas và Santo Domingo.
+- **Tỉnh.** Azuay, Bolivar, Chimborazo, Cotopaxi, El Oro, Esmeraldas, Guayas, Imbabura, Loja, Los Rios, Manabi, Pastaza, Pichincha, Santa Elena, Santo Domingo de los Tsachilas và Tungurahua.
+- **`National / Ecuador`.** 2012-12-24, 2012-12-31, 2014-12-26, 2016-05-01, 2016-05-07 và 2016-05-08.
+- **`Local / Guayaquil`.** 2016-07-24.
+
+</details>
 
 ### Giá dầu và giao dịch
 
-- Dải ngày của `oil.csv` phủ cả train và test. Có **43/1.218** ngày có dòng nhưng giá trống (3,53%) và **486** ngày trong dải không có dòng, đều rơi vào cuối tuần. Script in danh sách ngày của từng nhóm. Ngày đầu **2013-01-01** có giá trống và chuỗi chưa có giá trước đó để `ffill`. DE-05 cần chốt cách xử lý đầu chuỗi theo quy tắc chống rò rỉ dữ liệu.
-- Trong **90.936** cặp `(ngày, cửa hàng)` phân biệt của train, **83.488** cặp có dữ liệu giao dịch (**91,81%**). Ngày giao dịch cuối là **2017-08-15**, và có **0** ngày giao dịch trùng với test.
+- `oil.csv` phủ cả train và test. Có **43/1.218** bản ghi thiếu giá (3,53%) và **486** ngày cuối tuần thiếu bản ghi. **DE-05** tạo lưới ngày rồi điền bằng giá gần nhất trước đó (`ffill`). Riêng **2013-01-01** chưa có giá trước đó, nên xử lý theo ngoại lệ ngày đầu trong guideline. Script in danh sách ngày của cả hai nhóm.
+- Có giao dịch cho **83.488/90.936** cặp `(ngày, cửa hàng)` của train (**91,81%**). Giao dịch dừng ngày **2017-08-15**, trước đợt test. **DE-06** kiểm tra khóa cửa hàng và ghi rõ mốc dừng khi bàn giao bảng giao dịch.

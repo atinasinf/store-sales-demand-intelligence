@@ -1,5 +1,3 @@
-"""Audit the seven Store Sales CSVs before loading them into Bronze."""
-
 from datetime import timedelta
 from pathlib import Path
 import sys
