@@ -1,1 +1,54 @@
-# Đang đợi thực thi
+# DE-01: Locked Project Configuration (SS-TSF-2026-V4)
+# Owner: TV1 | Reviewer: TV2
+# Do not modify horizon, split boundaries, or core_family_window after lock.
+
+project:
+  id: "SS-TSF-2026-V4"
+  random_seed: 42
+  ablation_seeds: [42, 100, 2026]
+
+forecast:
+  horizon: 16                         # Khóa cứng khớp 16 ngày của test.csv
+  lags: [16, 21, 28, 35]              # Bắt buộc mọi lag >= horizon (16)
+  rolling_windows: [7, 14, 28]        # Tính trên y.shift(16)
+  target_transform: "log1p"           # z = ln(1 + sales), inverse = clip(expm1(z), 0, None)
+  core_families_top_k: 10
+  core_family_window:                 # Đúng 365 ngày kết thúc tại fold_1.train_end (chống leakage phạm vi)
+    start: "2016-06-29"
+    end:   "2017-06-28"
+
+splits:                               # Cắt tuyệt đối theo thời gian (mỗi khối kiểm định đúng 16 ngày)
+  fold_1:
+    train_start: "2013-01-01"
+    train_end:   "2017-06-28"
+    val_start:   "2017-06-29"
+    val_end:     "2017-07-14"         # 16 ngày
+  fold_2:
+    train_start: "2013-01-01"
+    train_end:   "2017-07-14"
+    val_start:   "2017-07-15"
+    val_end:     "2017-07-30"         # 16 ngày
+  local_test:
+    train_start: "2013-01-01"
+    train_end:   "2017-07-30"
+    test_start:  "2017-07-31"
+    test_end:    "2017-08-15"         # 16 ngày
+  kaggle_forecast:
+    train_start: "2013-01-01"
+    train_end:   "2017-08-15"
+    test_start:  "2017-08-16"
+    test_end:    "2017-08-31"         # 16 ngày
+
+unsupervised:
+  isolation_forest:
+    granularity: ["store_nbr", "date"]
+    contamination: 0.01
+    lag_window_days: 28               # Nối lên full_grid_df trước shift(16) -> 0 NaN trên Val/Test
+  kmeans:
+    k_candidates: [3, 4, 5, 6]
+    n_init: 20
+    min_cluster_size: 4               # Chọn K có Silhouette cao nhất và mỗi cụm >= 4 cửa hàng
+
+quantiles:
+  alphas: [0.10, 0.50, 0.90]
+  scope_file: "config/core_families.json"  # Chốt tại DA-02
