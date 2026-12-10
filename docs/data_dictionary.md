@@ -4,7 +4,8 @@
 - **Artifact Path:** `data/artifacts/ml_base_dataset.parquet`
 - **Generator Script:** `data_pipeline/03b_export_ml_base.py`
 - **Format & Compression:** Apache Parquet (`ZSTD`)
-- **Grain:** `(date, store_nbr, family)` — 1 dòng duy nhất cho mỗi cặp `(cửa hàng, ngành hàng)` mỗi ngày.
+- **Size & Shape (Verified):** `3,008,016` rows × `26` columns | `7.38 MB` | `pandas.read_parquet()` ~`3.72s` (`< 5s`)
+- **Grain:** `(date, store_nbr, family)` — 1 dòng duy nhất cho mỗi cặp `(cửa hàng, ngành hàng)` mỗi ngày (`1,688` ngày liên tục `2013-01-01`..`2017-08-15` × `54` cửa hàng × `33` ngành hàng).
 
 ---
 
@@ -25,15 +26,15 @@
 | 3 | `family` | `VARCHAR` (STRING) | `gold.dim_product_family` | No | Tên nhóm ngành hàng (`family_name`, 33 ngành hàng). |
 | 4 | `sales` | `DOUBLE` | `gold.fact_sales_daily` | No | Doanh số bán hàng (`>= 0.0`, giữ nguyên các ngày `0.0`). |
 | 5 | `onpromotion` | `INTEGER` | `gold.fact_sales_daily` | No | Số lượng mặt hàng đang khuyến mãi trong nhóm tại cửa hàng vào ngày `date`. |
-| 6 | `transactions_day` | `INTEGER` | `gold.fact_sales_daily` | Yes | Tổng lượt hóa đơn toàn cửa hàng trong ngày `date` (**CẤM dùng làm feature ML tại ngày `d`**). |
+| 6 | `transactions_day` | `INTEGER` | `gold.fact_sales_daily` | Yes (`252,912` NULL) | Tổng lượt hóa đơn toàn cửa hàng trong ngày `date` (**CẤM dùng làm feature ML tại ngày `d`**). |
 | 7 | `is_missing_day` | `BOOLEAN` | `gold.fact_sales_daily` | No | Cờ đánh dấu ngày được bổ sung khi tạo lưới lịch liên tục (vd: `25/12`). |
-| 8 | `year` | `BIGINT` | `gold.dim_date` | No | Năm dương lịch của `date`. |
-| 9 | `quarter` | `BIGINT` | `gold.dim_date` | No | Quý trong năm (`1..4`). |
-| 10 | `month` | `BIGINT` | `gold.dim_date` | No | Tháng trong năm (`1..12`). |
-| 11 | `day` | `BIGINT` | `gold.dim_date` | No | Ngày trong tháng (`1..31`). |
-| 12 | `day_of_week` | `BIGINT` | `gold.dim_date` | No | Thứ trong tuần theo chuẩn ISO (`1` = Thứ Hai .. `7` = Chủ Nhật). |
+| 8 | `year` | `INTEGER` | `gold.dim_date` | No | Năm dương lịch của `date`. |
+| 9 | `quarter` | `INTEGER` | `gold.dim_date` | No | Quý trong năm (`1..4`). |
+| 10 | `month` | `INTEGER` | `gold.dim_date` | No | Tháng trong năm (`1..12`). |
+| 11 | `day` | `INTEGER` | `gold.dim_date` | No | Ngày trong tháng (`1..31`). |
+| 12 | `day_of_week` | `INTEGER` | `gold.dim_date` | No | Thứ trong tuần theo chuẩn ISO (`1` = Thứ Hai .. `7` = Chủ Nhật). |
 | 13 | `is_weekend` | `INTEGER` | `gold.dim_date` | No | Cờ cuối tuần (`1` nếu Thứ Bảy hoặc Chủ Nhật, ngược lại `0`). |
-| 14 | `day_of_year` | `BIGINT` | `gold.dim_date` | No | Số thứ tự ngày trong năm (`1..366`). |
+| 14 | `day_of_year` | `INTEGER` | `gold.dim_date` | No | Số thứ tự ngày trong năm (`1..366`). |
 | 15 | `is_payday_cycle` | `INTEGER` | `gold.dim_date` | No | Cờ chu kỳ trả lương tại Ecuador (`1` nếu ngày `15` hoặc ngày cuối tháng, ngược lại `0`). |
 | 16 | `city` | `VARCHAR` (STRING) | `gold.dim_store` | No | Thành phố đặt cửa hàng (22 thành phố). |
 | 17 | `state` | `VARCHAR` (STRING) | `gold.dim_store` | No | Bang/tỉnh đặt cửa hàng (16 bang). |
