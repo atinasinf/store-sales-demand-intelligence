@@ -27,7 +27,7 @@ ORDER BY store_nbr;
 -- 2. silver.transactions_clean
 -- Grain: unique (date, store_nbr)
 -- Rules:
---   - Enforce transactions >= 0 and non-null.
+--   - Enforce transactions >= 0, non-null, and valid FK store_nbr in silver.stores_clean.
 --   - IMPORTANT: transactions.csv ends at 2017-08-15 (end of train.csv) and does
 --     NOT exist for test.csv (2017-08-16..2017-08-31).
 --   - Only used for EDA/DA (aggregated at store-day grain, NEVER summed across
@@ -41,4 +41,5 @@ SELECT
 FROM bronze.transactions
 WHERE transactions IS NOT NULL
   AND CAST(transactions AS INTEGER) >= 0
+  AND CAST(store_nbr AS INTEGER) IN (SELECT store_nbr FROM silver.stores_clean)
 ORDER BY date, store_nbr;
