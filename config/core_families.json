@@ -1,1 +1,19 @@
-{}
+{
+  "window": {
+    "start": "2016-06-29",
+    "end": "2017-06-28"
+  },
+  "top_k": 10,
+  "core_families": [
+    "GROCERY I",
+    "BEVERAGES",
+    "PRODUCE",
+    "CLEANING",
+    "DAIRY",
+    "BREAD/BAKERY",
+    "POULTRY",
+    "MEATS",
+    "PERSONAL CARE",
+    "DELI"
+  ]
+}
