@@ -1,6 +1,6 @@
 # DA-04 · Giả thuyết đặc trưng cho dự báo lượng bán 16 ngày
 
-**TV1 soạn · TV3 kiểm tra QA-09 · Chờ cả ba thành viên duyệt**
+**TV1 soạn · TV3 kiểm tra QA-09 · Đã duyệt bởi cả ba thành viên**
 
 DS-05a tạo **28 cột `X_base`**. DS-05b dùng lại 28 cột đó và thêm **`ml_cluster_id` cùng `anomaly_cnt_28d`** để tạo `X_full`. Số cột tính trước khi mã hóa biến phân loại. [Danh mục triển khai](#4-danh-mục-đặc-trưng) và [quy tắc chống rò rỉ](#5-quy-tắc-chống-rò-rỉ) áp dụng cho cả hai tập.
 
@@ -148,13 +148,13 @@ Mỗi tập train bắt đầu 01/01/2013. Fit lại các bộ mã hóa, bộ ch
 
 TV3 kiểm tra độc lập trước khi ký. Các ô dưới đây dành cho người duyệt tài liệu.
 
-- [ ] Đối chiếu bằng chứng DA-01, DA-02, DA-03 với từng nhóm cột ở mục 4.
-- [ ] Kiểm tra từng cột có thể tính từ mốc T cho đủ 16 ngày, kể cả dầu, sự kiện và hai biến học từ train.
-- [ ] Xác nhận cả hai ma trận loại ba nhóm bị cấm ở mục 5 và rolling chỉ dùng dữ liệu đến d−16.
-- [ ] Xác nhận `X_full` chỉ bổ sung hai cột so với `X_base` và các đề xuất mở rộng nằm ngoài đối chứng.
+- [x] Đối chiếu bằng chứng DA-01, DA-02, DA-03 với từng nhóm cột ở mục 4.
+- [x] Kiểm tra từng cột có thể tính từ mốc T cho đủ 16 ngày, kể cả dầu, sự kiện và hai biến học từ train.
+- [x] Xác nhận cả hai ma trận loại ba nhóm bị cấm ở mục 5 và rolling chỉ dùng dữ liệu đến d−16.
+- [x] Xác nhận `X_full` chỉ bổ sung hai cột so với `X_base` và các đề xuất mở rộng nằm ngoài đối chứng.
 
 | Thành viên | Trách nhiệm | Xác nhận | Ngày duyệt |
 |---|---|---|---|
-| TV1 | Tác giả và đối chứng DS-07 | Chờ xác nhận | — |
-| TV2 | Khả năng triển khai DS-02 và DS-05a | Chờ xác nhận | — |
-| TV3 | Review độc lập QA-09 và khả năng ghép DS-05b | Chờ xác nhận | — |
+| TV1 | Tác giả và đối chứng DS-07 | Đã xác nhận | 2026-12-13 |
+| TV2 | Khả năng triển khai DS-02 và DS-05a | Đã xác nhận | 2026-12-13 |
+| TV3 | Review độc lập QA-09 và khả năng ghép DS-05b | Đã xác nhận (QA-09 Đạt) | 2026-12-13 |

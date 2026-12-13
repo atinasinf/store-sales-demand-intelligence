@@ -280,7 +280,7 @@ def _render_time_series_chart(daily_df: pd.DataFrame, granularity: str) -> None:
         yaxis_title="Doanh số",
         hovermode="x unified",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_weekday_chart(daily_df: pd.DataFrame) -> None:
@@ -320,7 +320,7 @@ def _render_weekday_chart(daily_df: pd.DataFrame) -> None:
         xaxis_title=None,
         legend_title_text="",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_payday_chart(daily_df: pd.DataFrame) -> None:
@@ -386,7 +386,7 @@ def _render_payday_chart(daily_df: pd.DataFrame) -> None:
         margin=dict(l=20, r=20, t=45, b=20),
         xaxis_title=None,
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     if has_both:
         st.caption(
@@ -397,6 +397,18 @@ def _render_payday_chart(daily_df: pd.DataFrame) -> None:
         st.caption(
             "Khoảng lọc hiện tại chỉ chứa một nhóm ngày nên chưa tính được chênh lệch Payday Lift %."
         )
+
+
+def reset_filters() -> None:
+    """Clear shared filter state and Page 1 widget keys."""
+    for key in (
+        "ss_filters",
+        "da06_dates",
+        "da06_stores",
+        "da06_families",
+        "da06_exclude",
+    ):
+        st.session_state.pop(key, None)
 
 
 def main() -> None:
@@ -423,13 +435,38 @@ def main() -> None:
         nbr: f"CH #{nbr} — {city} ({stype})" for nbr, city, stype in store_options
     }
 
+    state = st.session_state
+    saved = state.get("ss_filters", {})
+    saved_start = saved.get("start_date", min_date)
+    saved_end = saved.get("end_date", max_date)
+    if (
+        isinstance(saved_start, date)
+        and isinstance(saved_end, date)
+        and min_date <= saved_start <= saved_end <= max_date
+    ):
+        default_dates = (saved_start, saved_end)
+    else:
+        default_dates = (min_date, max_date)
+
+    valid_stores = {nbr for nbr, _, _ in store_options}
+    valid_families = set(family_options)
+    for name, options, key in (
+        ("stores", valid_stores, "da06_stores"),
+        ("families", valid_families, "da06_families"),
+    ):
+        valid_vals = [v for v in state.get(key, saved.get(name, [])) if v in options]
+        if key not in state or state[key] != valid_vals:
+            state[key] = valid_vals
+    state.setdefault("da06_exclude", bool(saved.get("exclude_missing", True)))
+
     with st.sidebar:
         st.header("Bộ lọc Tổng quan")
         selected_dates = st.date_input(
             "Khoảng thời gian",
-            value=(min_date, max_date),
+            value=default_dates,
             min_value=min_date,
             max_value=max_date,
+            key="da06_dates",
         )
         if isinstance(selected_dates, (tuple, list)):
             if len(selected_dates) == 2:
@@ -450,16 +487,27 @@ def main() -> None:
             options=[nbr for nbr, _, _ in store_options],
             format_func=lambda nbr: store_labels.get(nbr, f"CH #{nbr}"),
             placeholder="Tất cả 54 cửa hàng",
+            key="da06_stores",
         )
         selected_families = st.multiselect(
             "Ngành hàng (`family`)",
             options=family_options,
             placeholder="Tất cả 33 ngành hàng",
+            key="da06_families",
         )
         exclude_missing = st.checkbox(
             "Loại trừ ngày siêu thị đóng cửa (`is_missing_day = FALSE`)",
-            value=True,
+            key="da06_exclude",
         )
+        st.button("Đặt lại bộ lọc", on_click=reset_filters, width="stretch")
+
+    state["ss_filters"] = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "stores": list(selected_stores),
+        "families": list(selected_families),
+        "exclude_missing": bool(exclude_missing),
+    }
 
     kpi, daily_df = load_overview_data(
         db_path_str=str(DB_PATH),

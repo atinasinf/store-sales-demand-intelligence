@@ -48,3 +48,29 @@ Kiểm thử bằng `streamlit.testing.v1.AppTest` trực tiếp trên các tran
 * **Quy ước & Toàn vẹn:** Cả hai phía đều lọc nhất quán `NOT is_missing_day`, không bị fan-out khi join ngày lễ theo `(date_key, store_nbr)`, xử lý an toàn ca biên không có mẫu số hoặc chỉ có ngày đóng cửa.
 * **Tốc độ phản hồi:** Toàn bộ thao tác lọc thực tế trên UI Streamlit (`0.218s` – `0.242s`) và truy vấn DuckDB chưa cache (`0.011s` – `0.140s`) đều **dưới 2 giây**, đáp ứng trọn vẹn cả `DA-05` lẫn `DA-08`.
 * **Đề xuất:** Đủ điều kiện gửi **TV3** kiểm định độc lập **`QA-08`** trên Excel v4 và chuẩn bị chốt **GATE-2 (DA Gate)** (sau khi hoàn tất `DA-09` & `QA-10`).
+
+---
+
+## 4. Xác nhận Kiểm định Độc lập `QA-08` (`TV3`) trên `gold.mart_*` (2026-12-13)
+
+Sau khi materialize đầy đủ 3 bảng `gold.mart_kpi_daily` (`3,008,016` dòng), `gold.mart_store_profile` (`54` dòng), `gold.mart_promo_impact` (`239,378` dòng) từ `data_pipeline/04_da_marts.sql` vào `data/warehouse/store_sales.duckdb`, **TV3** đã đối chiếu trực tiếp `load_overview_data` (`1_TongQuan.py`, `using_marts = True`) với truy vấn SQL độc lập từ `gold.fact_sales_daily` + `gold.dim_product_family`:
+
+| Ca (`QA-08`) | Bộ lọc (`exclude_missing = True`) | `using_marts` | Tổng Sales (Mart vs SQL) | Doanh số TB/Ngày (Mart vs SQL) | Phủ Promo % (Mart vs SQL) | Chênh lệch | Kết luận |
+|---|---|---|---:|---:|---:|---:|---|
+| **A** | Toàn hệ thống (`2013-01-01..2017-08-15`) | `True` | `1,073,644,952.20` | `637,556.38` | `20.37%` | `0.00` | **Đạt** |
+| **B** | Một cửa hàng: `store_nbr = 44` | `True` | `62,087,553.25` | `36,869.09` | `25.57%` | `0.00` | **Đạt** |
+| **C** | Ngành biên 0 promo: `BOOKS` | `True` | `6,438.00` | `3.82` | `0.00%` | `0.00` | **Đạt** |
+| **D** | Ngành có dấu phẩy: `LIQUOR,WINE,BEER` | `True` | `7,746,640.00` | `4,600.14` | `19.70%` | `0.00` | **Đạt** |
+
+- **Ký duyệt `QA-08` (`TV3`):** **Đã xác nhận Đạt (`0.00` chênh lệch)** — Ngày `2026-12-13`.
+
+---
+
+## 5. Xác nhận Kiểm định Độc lập `QA-10` (`TV1`) cho Trang 3 (`DA-09`) — 2026-12-13
+
+Kiểm định độc lập trên `dashboard/pages/3_DuBao_ML_SafetyStock.py`:
+- **Hợp đồng Schema Mục 2.4:** Khớp 100% qua `validate_metrics_schema` (`champion_model`, `models`, `ablation_multiseed`, `quantile`) và `validate_quantile_schema` (`split_name`, `date`, `store_nbr`, `family`, `y_true`, `p10`, `p50`, `p90`).
+- **Fallback MOCK & Tính đơn điệu phân vị:** Tự động sinh dữ liệu MOCK trong bộ nhớ khi chưa có `metrics.json` / `quantile_predictions.parquet` (không commit file mock `.parquet` lên Git), hiển thị cảnh báo `st.info` rõ ràng; kiểm chứng `generate_mock_artifacts()` trên `25,920` dòng (`local_test`, `fold_2`, `fold_1`) đạt `0 <= p10 <= p50 <= p90` trên **100%** số dòng (`0` vi phạm).
+- **Runtime (`Streamlit AppTest`):** `0` exception, thời gian tải ấm `0.311s` (`< 2.0s`).
+- **Ký duyệt `QA-10` (`TV1`):** **Đã xác nhận Đạt** — Ngày `2026-12-13`.
+
