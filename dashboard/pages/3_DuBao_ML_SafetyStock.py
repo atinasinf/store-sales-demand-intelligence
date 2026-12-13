@@ -413,7 +413,7 @@ def _render_block_1_models(metrics: dict[str, object]) -> None:
             "fit_seconds": "{:.2f}",
         }
     )
-    st.dataframe(styled, use_container_width=True, hide_index=True)
+    st.dataframe(styled, width="stretch", hide_index=True)
 
     st.caption(
         f"Ablation đa seed (`{ablation['seeds']}`): "
@@ -497,7 +497,7 @@ def _render_block_2_forecast(filtered_df: pd.DataFrame, split_name: str) -> None
         xaxis_title=None,
         yaxis_title="Tổng Doanh số",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_block_3_error_breakdown(
@@ -584,7 +584,7 @@ def _render_block_3_error_breakdown(
         coloraxis_showscale=False,
     )
     st.caption(scope_note)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def main() -> None:
