@@ -1,11 +1,3 @@
-[data-testid="stAppViewContainer"], [data-testid="stApp"] {
-    background: #fff;
-    color: #202524;
-}
-[data-testid="stSidebar"] {
-    background: #f7f8f8;
-    border-right: 1px solid #eceeed;
-}
 [data-testid="stSidebarUserContent"] {padding: 1.1rem 1rem 2rem}
 [data-testid="stSidebar"] h3 {padding: 0 .6rem 1rem; font-size: 1.2rem}
 [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .45rem}

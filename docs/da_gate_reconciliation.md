@@ -52,7 +52,7 @@ Chạy `python -m pytest -q -s` từ thư mục gốc sau khi dựng kho và Par
 
 ## 3. Phạm vi nghiệm thu
 
-Trang 3 hiện dùng dữ liệu giả lập. Kiểm tra đầu vào dùng tệp tạm theo cấu trúc v4. Cần đối chiếu lại với kết quả huấn luyện thật ở INT-01. QA-08 và QA-10 do thành viên phụ trách kiểm định độc lập trước khi chốt GATE-2.
+Trang 3 hiện dùng dữ liệu giả lập. Kiểm tra đầu vào dùng tệp tạm theo cấu trúc v4. Cần đối chiếu lại với kết quả huấn luyện thật ở INT-01. **`QA-08` (TV3) và `QA-10` (TV1) đã được kiểm định độc lập và ký xác nhận Đạt ở Mục 4 và Mục 5 bên dưới.**
 
 ## Phụ lục · Kết quả gốc tại PR #18 trước khi đổi giao diện
 
@@ -83,7 +83,7 @@ Kiểm thử bằng `streamlit.testing.v1.AppTest` trực tiếp trên các tran
 
 ## 4. Xác nhận Kiểm định Độc lập `QA-08` (`TV3`) trên `gold.mart_*` (2026-12-13)
 
-Sau khi materialize đầy đủ 3 bảng `gold.mart_kpi_daily` (`3,008,016` dòng), `gold.mart_store_profile` (`54` dòng), `gold.mart_promo_impact` (`239,378` dòng) từ `data_pipeline/04_da_marts.sql` vào `data/warehouse/store_sales.duckdb`, **TV3** đã đối chiếu trực tiếp `load_overview_data` (`1_TongQuan.py`, `using_marts = True`) với truy vấn SQL độc lập từ `gold.fact_sales_daily` + `gold.dim_product_family`:
+Sau khi materialize đầy đủ 3 bảng `gold.mart_kpi_daily` (`3,008,016` dòng), `gold.mart_store_profile` (`54` dòng), `gold.mart_promo_impact` (`239,378` dòng) từ `data_pipeline/04_da_marts.sql` vào `data/warehouse/store_sales.duckdb`, **TV3** đã đối chiếu trực tiếp truy vấn đọc Mart của Trang 1 (`daily_sales` trong `dashboard/common/data.py` & `1_TongQuan.py`; trước PR #19 là `load_overview_data`) với truy vấn SQL độc lập từ `gold.fact_sales_daily` + `gold.dim_product_family`:
 
 | Ca (`QA-08`) | Bộ lọc (`exclude_missing = True`) | `using_marts` | Tổng Sales (Mart vs SQL) | Doanh số TB/Ngày (Mart vs SQL) | Phủ Promo % (Mart vs SQL) | Chênh lệch | Kết luận |
 |---|---|---|---:|---:|---:|---:|---|
@@ -99,7 +99,7 @@ Sau khi materialize đầy đủ 3 bảng `gold.mart_kpi_daily` (`3,008,016` dò
 ## 5. Xác nhận Kiểm định Độc lập `QA-10` (`TV1`) cho Trang 3 (`DA-09`) — 2026-12-13
 
 Kiểm định độc lập trên `dashboard/pages/3_DuBao_ML_SafetyStock.py`:
-- **Hợp đồng Schema Mục 2.4:** Khớp 100% qua `validate_metrics_schema` (`champion_model`, `models`, `ablation_multiseed`, `quantile`) và `validate_quantile_schema` (`split_name`, `date`, `store_nbr`, `family`, `y_true`, `p10`, `p50`, `p90`).
+- **Hợp đồng Schema Mục 2.4:** Khớp 100% qua `validate_metrics_schema` (`champion_model`, `models`, `ablation_multiseed`, `quantile`) và `validate_predictions(..., quantiles=True)` trong `dashboard/common/forecast.py` (trước PR #19 là `validate_quantile_schema`: `split_name`, `date`, `store_nbr`, `family`, `y_true`, `p10`, `p50`, `p90`).
 - **Fallback MOCK & Tính đơn điệu phân vị:** Tự động sinh dữ liệu MOCK trong bộ nhớ khi chưa có `metrics.json` / `quantile_predictions.parquet` (không commit file mock `.parquet` lên Git), hiển thị cảnh báo `st.info` rõ ràng; kiểm chứng `generate_mock_artifacts()` trên `25,920` dòng (`local_test`, `fold_2`, `fold_1`) đạt `0 <= p10 <= p50 <= p90` trên **100%** số dòng (`0` vi phạm).
 - **Runtime (`Streamlit AppTest`):** `0` exception, thời gian tải ấm `0.311s` (`< 2.0s`).
 - **Ký duyệt `QA-10` (`TV1`):** **Đã xác nhận Đạt** — Ngày `2026-12-13`.
