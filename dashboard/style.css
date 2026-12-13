@@ -1,0 +1,35 @@
+[data-testid="stAppViewContainer"], [data-testid="stApp"] {
+    background: #fff;
+    color: #202524;
+}
+[data-testid="stSidebar"] {
+    background: #f7f8f8;
+    border-right: 1px solid #eceeed;
+}
+[data-testid="stSidebarUserContent"] {padding: 1.1rem 1rem 2rem}
+[data-testid="stSidebar"] h3 {padding: 0 .6rem 1rem; font-size: 1.2rem}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .45rem}
+[data-testid="stMainBlockContainer"] {max-width: 1160px; padding: 3.5rem 4% 4rem}
+[data-testid="stPageLink-NavLink"] {border-radius: 12px; padding: .65rem .8rem}
+[data-testid="stPageLink-NavLink"][aria-current="page"] {background: #e7ebea}
+[data-testid="stPageLink"] p {font-weight: 500}
+h1 {letter-spacing: -.045em; font-size: clamp(1.75rem, 3vw, 2.35rem)!important; padding-bottom: 0!important}
+h3 {letter-spacing: -.025em; font-size: 1.1rem!important}
+[data-testid="stMetric"] {
+    border: 1px solid #e6e9e8;
+    border-radius: 18px;
+    padding: 1rem 1.15rem;
+    box-shadow: 0 2px 5px #162b2505;
+}
+[data-testid="stMetricValue"] {font-size: clamp(1.2rem, 1.8vw, 1.65rem); letter-spacing: -.035em}
+[data-testid="stMetricValue"] > div {white-space: normal; overflow-wrap: anywhere}
+[data-testid="stMetricLabel"] p, [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {color: #535e5b!important; opacity: 1!important}
+[data-testid="stBaseButton-secondary"] {border-radius: 24px}
+[data-testid="stToolbar"] {right: .8rem}
+@media (max-width: 760px) {
+    [data-testid="stMainBlockContainer"] {padding: 3.5rem 1rem 2rem}
+    [data-testid="stMetric"] {padding: .8rem}
+    [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] {
+        flex: 1 1 42%; min-width: 42%;
+    }
+}

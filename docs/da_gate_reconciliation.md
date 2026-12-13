@@ -12,11 +12,11 @@
 
 | Ca | Trang | Bộ lọc thật | Chỉ số | Giá trị Dashboard | Truy vấn SQL Độc lập (`fact` + `dim`) | Giá trị SQL | Chênh lệch | Latency (`uncached`) | Kết luận |
 |---:|---|---|---|---:|---|---:|---:|---:|---|
-| **1** | Trang 1 | Toàn hệ thống (`2013-01-01`..`2017-08-15`, `54` CH, `33` ngành, `is_missing_day=FALSE`) | Tổng sales | `1,073,644,952.20` *(UI: `1.07 tỷ`)* | `SELECT SUM(sales) FROM gold.fact_sales_daily WHERE date_key BETWEEN '2013-01-01' AND '2017-08-15' AND NOT is_missing_day` | `1,073,644,952.20` | `0.00` | `0.057s` | **Đạt** |
-| **2** | Trang 1 | Tháng `07/2017` (`2017-07-01`..`2017-07-31`, toàn chuỗi) | Lượng bán TB / ngày | `871,337.99` *(UI: `871,338.0`)* | `SELECT SUM(sales) / COUNT(DISTINCT date_key) FROM gold.fact_sales_daily WHERE date_key BETWEEN '2017-07-01' AND '2017-07-31' AND NOT is_missing_day` | `871,337.99` | `0.00` | `0.012s` | **Đạt** |
+| **1** | Trang 1 | Toàn hệ thống (`2013-01-01`..`2017-08-15`, `54` CH, `33` ngành, `is_missing_day=FALSE`) | Tổng sales | `1,073,644,952.20` *(UI hiện tại `1,07 tỷ`)* | `SELECT SUM(sales) FROM gold.fact_sales_daily WHERE date_key BETWEEN '2013-01-01' AND '2017-08-15' AND NOT is_missing_day` | `1,073,644,952.20` | `0.00` | `0.057s` | **Đạt** |
+| **2** | Trang 1 | Tháng `07/2017` (`2017-07-01`..`2017-07-31`, toàn chuỗi) | Lượng bán TB / ngày | `871,337.99` *(UI hiện tại `871.337,99`)* | `SELECT SUM(sales) / COUNT(DISTINCT date_key) FROM gold.fact_sales_daily WHERE date_key BETWEEN '2017-07-01' AND '2017-07-31' AND NOT is_missing_day` | `871,337.99` | `0.00` | `0.012s` | **Đạt** |
 | **3** | Trang 1 | Một cửa hàng: `store_nbr = 44` (`2013-01-01`..`2017-08-15`) | Tổng sales cửa hàng | `62,087,553.25` | `SELECT SUM(sales) FROM gold.fact_sales_daily WHERE store_nbr = 44 AND NOT is_missing_day` | `62,087,553.25` | `0.00` | `0.028s` | **Đạt** |
 | **4** | Trang 1 | Một ngành trong 1 tháng: `family = 'GROCERY I'`, `12/2016` (`2016-12-01`..`2016-12-31`) | Số cửa hàng trong phạm vi lọc | `54` | `SELECT COUNT(DISTINCT f.store_nbr) FROM gold.fact_sales_daily f JOIN gold.dim_product_family pf USING (family_id) WHERE f.date_key BETWEEN '2016-12-01' AND '2016-12-31' AND pf.family_name = 'GROCERY I' AND NOT f.is_missing_day` | `54` | `0` | `0.011s` | **Đạt** |
-| **5** | Trang 1 | Một CH + một ngành: `store_nbr = 1`, `family = 'BEVERAGES'` (toàn kỳ) | Tỷ lệ ngày có promo (%) | `60.51%` | `SELECT 100.0 * COUNT(*) FILTER (WHERE f.onpromotion > 0) / COUNT(*) FROM gold.fact_sales_daily f JOIN gold.dim_product_family pf USING (family_id) WHERE f.store_nbr = 1 AND pf.family_name = 'BEVERAGES' AND NOT f.is_missing_day` | `60.51%` | `0.00%` | `0.024s` | **Đạt** |
+| **5** | Trang 1 | Một CH + một ngành: `store_nbr = 1`, `family = 'BEVERAGES'` (toàn kỳ) | Tỷ lệ dòng có khuyến mãi (%) | `60.51%` | `SELECT 100.0 * COUNT(*) FILTER (WHERE f.onpromotion > 0) / COUNT(*) FROM gold.fact_sales_daily f JOIN gold.dim_product_family pf USING (family_id) WHERE f.store_nbr = 1 AND pf.family_name = 'BEVERAGES' AND NOT f.is_missing_day` | `60.51%` | `0.00%` | `0.024s` | **Đạt** |
 | **6** | Trang 2 | Ngành có đủ 2 nhóm promo: `family = 'GROCERY I'` (toàn kỳ, `54` CH) | Promo lift (%) | `+62.31%` | `SELECT 100.0 * (AVG(CASE WHEN f.onpromotion > 0 THEN f.sales END) / NULLIF(AVG(CASE WHEN f.onpromotion = 0 THEN f.sales END), 0) - 1) FROM gold.fact_sales_daily f JOIN gold.dim_product_family pf USING (family_id) WHERE pf.family_name = 'GROCERY I' AND NOT f.is_missing_day` | `+62.31%` | `0.00%` | `0.078s` | **Đạt** |
 | **7** | Trang 2 | Ngành zero-sales cao tại 1 ô heatmap: `store_nbr = 1`, `family = 'BABY CARE'` | Tỷ lệ zero-sales ô heatmap (%) | `100.00%` | `SELECT 100.0 * COUNT(*) FILTER (WHERE f.sales = 0) / COUNT(*) FROM gold.fact_sales_daily f JOIN gold.dim_product_family pf USING (family_id) WHERE f.store_nbr = 1 AND pf.family_name = 'BABY CARE' AND NOT f.is_missing_day` | `100.00%` | `0.00%` | `0.024s` | **Đạt** |
 | **8** | Trang 2 | Một CH trong khoảng có lễ: `store_nbr = 1`, năm `2016` (`2016-01-01`..`2016-12-31`) | Lượng bán TB nhóm `is_holiday_off` (`100`) | `236.21` | `SELECT AVG(f.sales) FROM gold.fact_sales_daily f LEFT JOIN gold.dim_holiday_store_daily h ON f.date_key = h.date_key AND f.store_nbr = h.store_nbr WHERE f.store_nbr = 1 AND f.date_key BETWEEN '2016-01-01' AND '2016-12-31' AND NOT f.is_missing_day AND COALESCE(h.is_holiday_off,0)=1 AND COALESCE(h.is_work_day,0)=0 AND COALESCE(h.is_event,0)=0` | `236.21` | `0.00` | `0.026s` | **Đạt** |
@@ -26,7 +26,37 @@
 
 ---
 
-## 2. Kiểm thử Giao diện Thực tế (`Streamlit AppTest`) & Hiệu năng Bộ lọc (`< 2s`)
+## 2. Kiểm tra lại sau khi đồng bộ DA-06 đến DA-09 · 13/12/2026
+
+Đã chạy các truy vấn trong bảng bằng DuckDB local. Cả 10 tổ hợp khớp dữ liệu tính cho Dashboard khi làm tròn hai chữ số thập phân, gồm cả 9a và 9b. Kho local dùng Gold trực tiếp. Đường đọc Mart được kiểm tra riêng trên kho DuckDB tạm. Bảng đối chiếu dùng dấu chấm thập phân theo SQL. Thẻ KPI dùng dấu phẩy thập phân.
+
+Một dòng quan sát đại diện cho một ngày × cửa hàng × ngành. Có 611.329 / 3.000.888 dòng khuyến mãi (20,37%). Nếu đếm ngày có ít nhất một dòng khuyến mãi, kết quả là 1.230 / 1.684 (73,04%). Ca 5 chỉ có một cửa hàng và một ngành nên hai cách tính trùng nhau. Ca T09 kiểm tra mẫu số toàn chuỗi.
+
+Chạy `python -m pytest -q -s` từ thư mục gốc sau khi dựng kho và Parquet. Các tình huống dưới đây được nhóm trong `tests/test_dashboard.py` và kiểm tra giao diện trực tiếp.
+
+| Ca | Kết quả | Bằng chứng |
+|---|---|---|
+| T01–02 | Đạt | Chuyển hai chiều giữ ngày, cửa hàng 40 và ngành đã chọn. |
+| T03–04 | Đạt | Đặt lại khôi phục toàn chuỗi. Đi qua Trang 3 vẫn giữ lựa chọn lịch sử. |
+| T05–06 | Đạt | Ngày 25/12/2016 trả cảnh báo. Bật thông tin 4 ngày bù, 7.128 dòng, KPI giữ nguyên. |
+| T07 | Đạt | 14–15/07/2017, cửa hàng 40, BABY CARE hiển thị dấu gạch và giải thích nền bằng 0. |
+| T08–10 | Đạt | BOOKS thiếu nhóm khuyến mãi, toàn chuỗi 20,37% dòng có khuyến mãi, GROCERY I chênh lệch +62,31%. |
+| T11 | Đạt | Thử cả Gold và Mart trên kho tạm, có kiểm tra đổi nguồn. |
+| T12–14 | Đạt | Trang 3 gắn nhãn giả lập. Bộ tệp mẫu hợp lệ đọc thành công. Thiếu tệp và thiếu y_pred đều báo lỗi. |
+| T15 | Đạt | Một cửa hàng × ngành còn 16 quan sát. Bật so sánh toàn tập trả 8.640 quan sát giả lập. |
+| T16 | Đạt | Từ chối P10 lớn hơn P90. |
+| T17 | Đạt | Sidebar có một menu bốn liên kết. |
+| T18 | Đạt | Thay file Parquet và đổi nguồn DuckDB tại cùng đường dẫn đều làm mới kết quả. |
+| T19 | Đạt | AppTest đổi sang tháng 7/2017 và GROCERY I lần lượt mất 0,28 và 0,52 giây trong lượt đo local cuối, mục tiêu dưới 2 giây. |
+| T20 | Đã kiểm tra | Đã mở trang chủ và cả ba trang trên trình duyệt. Kiểm tra bố cục laptop 1366 × 820 và trang chủ ở cửa sổ hẹp. |
+
+## 3. Phạm vi nghiệm thu
+
+Trang 3 hiện dùng dữ liệu giả lập. Kiểm tra đầu vào dùng tệp tạm theo cấu trúc v4. Cần đối chiếu lại với kết quả huấn luyện thật ở INT-01. QA-08 và QA-10 do thành viên phụ trách kiểm định độc lập trước khi chốt GATE-2.
+
+## Phụ lục · Kết quả gốc tại PR #18 trước khi đổi giao diện
+
+### 2. Kiểm thử Giao diện Thực tế (`Streamlit AppTest`) & Hiệu năng Bộ lọc (`< 2s`)
 
 Kiểm thử bằng `streamlit.testing.v1.AppTest` trực tiếp trên các trang Streamlit (xác nhận giao diện render không lỗi runtime và hoàn tất tiêu chí đo tốc độ tải trên Dashboard của `DA-05`):
 
@@ -42,7 +72,7 @@ Kiểm thử bằng `streamlit.testing.v1.AppTest` trực tiếp trên các tran
 
 ---
 
-## 3. Kết luận DA-08 & Trạng thái DA Gate
+### 3. Kết luận DA-08 & Trạng thái DA Gate
 
 * **Kết quả đối chiếu:** **10/10 tổ hợp kiểm tra khớp 100%** (`Chênh lệch = 0`) giữa Dashboard (`1_TongQuan.py`, `2_KhuyenMai_Le.py`) và truy vấn SQL độc lập trực tiếp từ bảng `gold.fact_sales_daily` + các bảng `gold.dim_*`.
 * **Quy ước & Toàn vẹn:** Cả hai phía đều lọc nhất quán `NOT is_missing_day`, không bị fan-out khi join ngày lễ theo `(date_key, store_nbr)`, xử lý an toàn ca biên không có mẫu số hoặc chỉ có ngày đóng cửa.
