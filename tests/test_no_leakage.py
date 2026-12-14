@@ -228,3 +228,88 @@ def test_metrics_rmsle_mae_pinball_values_and_edges() -> None:
 
 
 # --- Part 2 (DS-05a / DS-05b): Perturbation Tests to be added by TV2/TV3 ---
+from src.features.features_base import (  # noqa: E402
+    BASE_FEATURE_COLUMNS,
+    build_base_features,
+    split_xy,
+)
+
+PARQUET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parquet"
+
+
+def assert_perturbation_invariant(
+    df: pd.DataFrame,
+    cfg: dict,
+    eval_mask: pd.Series,
+    feature_fn,
+    feature_cols: list[str],
+) -> None:
+    """Corrupt Val/Test `sales` to 999999.0 and assert eval features are bit-identical."""
+    eval_dates = set(pd.to_datetime(df.loc[eval_mask, "date"]).unique())
+
+    orig_out = feature_fn(df, cfg)
+    orig_eval = pd.to_datetime(orig_out["date"]).isin(eval_dates)
+    X1 = orig_out.loc[orig_eval, feature_cols].reset_index(drop=True)
+
+    df_bad = df.copy()
+    df_bad.loc[eval_mask, "sales"] = 999999.0
+    bad_out = feature_fn(df_bad, cfg)
+    bad_eval = pd.to_datetime(bad_out["date"]).isin(eval_dates)
+    X2 = bad_out.loc[bad_eval, feature_cols].reset_index(drop=True)
+
+    pd.testing.assert_frame_equal(X1, X2, check_exact=True)
+
+
+def test_base_features_schema_and_forbidden_columns() -> None:
+    """Verify X_base has exact 28 DA-04 columns and excludes all forbidden/leakage fields."""
+    assert len(BASE_FEATURE_COLUMNS) == 28
+    assert len(set(BASE_FEATURE_COLUMNS)) == 28
+
+    forbidden = {
+        "transactions_day",
+        "dcoilwtico_ffill",
+        "is_anomaly_day",
+        "is_missing_day",
+        "sales",
+        "date",
+    }
+    assert forbidden.isdisjoint(BASE_FEATURE_COLUMNS)
+
+    horizon = int(load_config(CONFIG_PATH)["forecast"]["horizon"])
+    for col in BASE_FEATURE_COLUMNS:
+        if col.startswith("sales_lag_"):
+            assert int(col.rsplit("_", 1)[-1]) >= horizon
+        if col.startswith("oil_lag"):
+            assert int(col.replace("oil_lag", "")) >= horizon
+
+
+def test_perturbation_no_leakage() -> None:
+    """Run DS-05a Perturbation Test across fold_1, fold_2, and local_test."""
+    assert PARQUET_PATH.is_file(), f"Missing parquet artifact: {PARQUET_PATH}"
+    cfg = load_config(CONFIG_PATH)
+    df = pd.read_parquet(PARQUET_PATH)
+
+    # Subset representative stores (keeps runtime fast while testing exact full-calendar lags)
+    sample_stores = (1, 2, 44, 52)
+    df_sub = df[df["store_nbr"].isin(sample_stores)].reset_index(drop=True)
+
+    base_sub = build_base_features(df_sub, cfg)
+    X_all, y_all = split_xy(base_sub)
+    assert list(X_all.columns) == BASE_FEATURE_COLUMNS
+    assert len(y_all) == len(df_sub)
+    assert "transactions_day" not in base_sub.columns
+    assert "dcoilwtico_ffill" not in base_sub.columns
+
+    for split_name in EVAL_SPLITS:
+        _, eval_mask_sub = get_split_masks(df_sub["date"], cfg, split_name)
+        assert_perturbation_invariant(
+            df=df_sub,
+            cfg=cfg,
+            eval_mask=eval_mask_sub,
+            feature_fn=build_base_features,
+            feature_cols=BASE_FEATURE_COLUMNS,
+        )
+
+        _, eval_mask_out = get_split_masks(base_sub["date"], cfg, split_name)
+        assert int(base_sub.loc[eval_mask_out, BASE_FEATURE_COLUMNS].isna().sum().sum()) == 0
+
