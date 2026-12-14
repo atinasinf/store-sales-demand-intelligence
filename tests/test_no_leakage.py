@@ -1,1 +1,230 @@
-# Đang đợi thực thi
+"""DS-01 (Part 1): Time-based validation split & metric tests against data leakage.
+
+Owner: TV1 | Reviewer: TV2 (QA-11)
+Run: pytest -v tests/test_no_leakage.py -k "split"
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.models.validation import (  # noqa: E402
+    EVAL_SPLITS,
+    get_split_masks,
+    get_splits,
+    load_config,
+    mae,
+    pinball_loss,
+    rmsle,
+)
+
+CONFIG_PATH = REPO_ROOT / "config" / "config.yaml"
+PARQUET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parquet"
+
+
+def test_split_boundaries_and_horizon_on_parquet() -> None:
+    """Verify strict time order, 16-day contiguous blocks, and exact grid counts on ml_base_dataset.parquet."""
+    assert CONFIG_PATH.is_file(), f"Config not found: {CONFIG_PATH}"
+    assert PARQUET_PATH.is_file(), f"Parquet artifact not found: {PARQUET_PATH}"
+
+    cfg = load_config(CONFIG_PATH)
+    assert load_config() == cfg
+    horizon = int(cfg["forecast"]["horizon"])
+    assert horizon == 16
+
+    df = pd.read_parquet(PARQUET_PATH, columns=["date", "store_nbr", "family"])
+    dates_ts = pd.to_datetime(df["date"])
+    splits = get_splits(df, cfg, split_names=EVAL_SPLITS)
+
+    expected_rows_per_eval = horizon * 54 * 33  # 28,512 rows per 16-day block
+    prev_eval_max: pd.Timestamp | None = None
+
+    for name in EVAL_SPLITS:
+        train_mask, eval_mask = splits[name]
+        sp = cfg["splits"][name]
+        eval_start = pd.Timestamp(sp.get("val_start", sp.get("test_start")))
+        eval_end = pd.Timestamp(sp.get("val_end", sp.get("test_end")))
+
+        train_dates = dates_ts[train_mask]
+        eval_dates = dates_ts[eval_mask]
+
+        assert train_dates.min() == pd.Timestamp(sp["train_start"])
+        assert train_dates.max() == pd.Timestamp(sp["train_end"])
+        assert eval_dates.min() == eval_start
+        assert eval_dates.max() == eval_end
+        assert train_dates.max() < eval_dates.min()
+
+        assert eval_dates.nunique() == 16
+        assert (eval_dates.max() - eval_dates.min()).days + 1 == 16
+
+        eval_df = df.loc[eval_mask]
+        assert len(eval_df) == expected_rows_per_eval
+        assert not eval_df.duplicated(subset=["date", "store_nbr", "family"]).any()
+
+        if prev_eval_max is not None:
+            assert prev_eval_max < eval_dates.min()
+        prev_eval_max = eval_dates.max()
+
+
+def test_split_handles_object_date_and_datetime64() -> None:
+    """Verify get_split_masks yields identical masks for datetime.date objects and datetime64[ns]."""
+    cfg = load_config(CONFIG_PATH)
+    date_range = pd.date_range("2013-01-01", "2017-08-15", freq="D")
+    s_dt64 = pd.Series(date_range)
+    s_obj = pd.Series(date_range.date, dtype=object)
+
+    for split_name in EVAL_SPLITS:
+        tr_dt, ev_dt = get_split_masks(s_dt64, cfg, split_name)
+        tr_obj, ev_obj = get_split_masks(s_obj, cfg, split_name)
+        assert tr_dt.equals(tr_obj)
+        assert ev_dt.equals(ev_obj)
+
+
+def test_split_order_agnostic_and_overlap_guard() -> None:
+    """Verify get_splits accepts descending split_names while still rejecting overlapping eval windows."""
+    cfg = load_config()
+    df_dates = pd.DataFrame(
+        {"date": pd.date_range("2013-01-01", "2017-08-15", freq="D")}
+    )
+
+    desc_order = ("local_test", "fold_2", "fold_1")
+    desc_splits = get_splits(df_dates, cfg, split_names=desc_order)
+    assert tuple(desc_splits.keys()) == desc_order
+
+    overlap_eval_cfg = {
+        "forecast": {"horizon": 16},
+        "splits": {
+            "f1": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-06-28",
+                "val_start": "2017-06-29",
+                "val_end": "2017-07-14",
+            },
+            "f2": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-07-10",
+                "val_start": "2017-07-11",
+                "val_end": "2017-07-26",
+            },
+        },
+    }
+    with pytest.raises(AssertionError, match="TIME ORDER VIOLATION"):
+        get_splits(df_dates, overlap_eval_cfg, split_names=("f2", "f1"))
+
+
+def test_split_rejects_time_order_violation_and_wrong_horizon() -> None:
+    """Verify get_split_masks rejects overlapping train/eval windows and non-16-day horizons."""
+    dates = pd.Series(pd.date_range("2017-06-01", "2017-07-20", freq="D"))
+
+    overlap_cfg = {
+        "forecast": {"horizon": 16},
+        "splits": {
+            "bad_overlap": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-06-29",
+                "val_start": "2017-06-29",
+                "val_end": "2017-07-14",
+            }
+        },
+    }
+    with pytest.raises(AssertionError, match="TIME ORDER VIOLATION"):
+        get_split_masks(dates, overlap_cfg, "bad_overlap")
+
+    short_cfg = {
+        "forecast": {"horizon": 16},
+        "splits": {
+            "bad_short": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-06-28",
+                "val_start": "2017-06-29",
+                "val_end": "2017-07-13",  # 15 days
+            }
+        },
+    }
+    with pytest.raises(AssertionError, match="HORIZON != 16"):
+        get_split_masks(dates, short_cfg, "bad_short")
+
+    # 16 unique days spread over a 17-calendar-day span (missing 2017-07-05)
+    gapped_dates = dates[dates != pd.Timestamp("2017-07-05")].reset_index(drop=True)
+    gap_cfg = {
+        "forecast": {"horizon": 16},
+        "splits": {
+            "bad_gap": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-06-28",
+                "val_start": "2017-06-29",
+                "val_end": "2017-07-15",
+            }
+        },
+    }
+    with pytest.raises(AssertionError, match="Eval span is 17 calendar days"):
+        get_split_masks(gapped_dates, gap_cfg, "bad_gap")
+
+    missing_bounds_cfg = {
+        "forecast": {"horizon": 16},
+        "splits": {
+            "bad_keys": {
+                "train_start": "2017-06-01",
+                "train_end": "2017-06-28",
+            }
+        },
+    }
+    with pytest.raises(KeyError, match="Missing eval date bounds"):
+        get_split_masks(dates, missing_bounds_cfg, "bad_keys")
+
+
+def test_metrics_rmsle_mae_pinball_values_and_edges() -> None:
+    """Verify RMSLE, MAE, and Pinball Loss exact values, clipping, symmetry/asymmetry, and guards."""
+    y_true = np.array([0.0, 3.0, 15.0])
+    assert rmsle(y_true, y_true) == 0.0
+    assert mae(y_true, y_true) == 0.0
+    assert pinball_loss(y_true, y_true, 0.5) == 0.0
+
+    # Negative predictions must be clipped to 0.0 before log1p / MAE / Pinball
+    y_pred = np.array([-5.0, 7.0, 10.0])
+    expected_rmsle = np.sqrt(
+        np.mean(
+            (np.log1p(np.array([0.0, 7.0, 10.0])) - np.log1p(y_true)) ** 2
+        )
+    )
+    expected_mae = np.mean(np.abs(y_true - np.array([0.0, 7.0, 10.0])))
+    assert rmsle(y_true, y_pred) == pytest.approx(expected_rmsle, rel=1e-12)
+    assert mae(y_true, y_pred) == pytest.approx(expected_mae, rel=1e-12)
+    assert pinball_loss(y_true, y_pred, 0.5) == pytest.approx(
+        0.5 * expected_mae, rel=1e-12
+    )
+
+    # Pinball asymmetry: under-prediction penalized more at alpha=0.90; over-prediction at alpha=0.10
+    loss_low = pinball_loss([10.0], [4.0], alpha=0.10)
+    loss_high = pinball_loss([10.0], [4.0], alpha=0.90)
+    assert loss_low == pytest.approx(0.6, rel=1e-12)
+    assert loss_high == pytest.approx(5.4, rel=1e-12)
+    assert loss_high > loss_low
+
+    over_low = pinball_loss([4.0], [10.0], alpha=0.10)
+    over_high = pinball_loss([4.0], [10.0], alpha=0.90)
+    assert over_low == pytest.approx(5.4, rel=1e-12)
+    assert over_high == pytest.approx(0.6, rel=1e-12)
+    assert over_low > over_high
+
+    with pytest.raises(ValueError, match="empty"):
+        rmsle([], [])
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        mae([1.0, 2.0], [1.0])
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        rmsle([1.0, np.nan], [1.0, 2.0])
+    for bad_alpha in (0.0, 1.0, -0.1, True):
+        with pytest.raises(ValueError, match="alpha"):
+            pinball_loss([1.0], [1.0], alpha=bad_alpha)
+
+
+# --- Part 2 (DS-05a / DS-05b): Perturbation Tests to be added by TV2/TV3 ---
