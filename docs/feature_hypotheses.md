@@ -195,14 +195,14 @@ Tất cả cột dưới đây khớp 1-1 với thực thể `FeatureMatrixV2` t
 | Quanh ngày lễ | `is_day_before_holiday` | `INT {0, 1}` — bật khi ngày `d+1` có `is_holiday_off = 1` của cùng cửa hàng | Có (lịch lễ đã biết tại `T`) | Bắt sức mua gom hàng trước ngày nghỉ |
 | Quanh ngày lễ | `is_day_after_holiday` | `INT {0, 1}` — bật khi ngày `d-1` có `is_holiday_off = 1` của cùng cửa hàng | Có (lịch lễ đã biết tại `T`) | Bắt nhịp sụt/hồi sau ngày nghỉ |
 | Quanh ngày lễ | `is_holiday_weekend` | `INT {0, 1}` — bật cho Thứ Bảy/Chủ Nhật liền sau Thứ Sáu nghỉ lễ hoặc liền trước Thứ Hai nghỉ lễ | Có (lịch lễ đã biết tại `T`) | Xử lý kịch bản cầu lễ cuối tuần như `12–13/08/2017` |
-| Làm sạch sự kiện | `is_event_clean` | `INT {0, 1}` — từ `is_event`, đã loại đúng **31 ngày** động đất `Terremoto Manabi` (`2016-04-16..2016-05-16`) theo `bronze.holidays_events.description` | Có (đã tách biến cố bất ngờ) | Đã kiểm chứng trên DuckDB: `31` ngày/dòng duy nhất |
+| Làm sạch sự kiện | `is_event_clean` | `INT {0, 1}` — **thay thế hoàn toàn** `is_event` thô trong `X_base_v2` (đã loại đúng **31 ngày** động đất `Terremoto Manabi`, `2016-04-16..2016-05-16` theo `bronze.holidays_events.description`) | Có (đã tách biến cố bất ngờ) | Đã kiểm chứng trên DuckDB: `31` ngày/dòng duy nhất; không giữ song song `is_event` thô |
 | Khuyến mãi nhân quả | `promo_roll_mean_7` | `rolling(7, min_periods=1).mean()` trên `onpromotion` (`DOUBLE >= 0`, đến hết ngày `d`) | Có (kế hoạch `onpromotion` đến `d`) | Đo mật độ khuyến mãi ngắn hạn 1 tuần |
 | Khuyến mãi nhân quả | `promo_roll_mean_28` | `rolling(28, min_periods=1).mean()` trên `onpromotion` (`DOUBLE >= 0`, đến hết ngày `d`) | Có (kế hoạch `onpromotion` đến `d`) | Đo mặt bằng khuyến mãi nền 4 tuần |
 | Khuyến mãi nhân quả | `promo_ratio_28d` | `onpromotion / (promo_roll_mean_28 + 1e-6)` (`DOUBLE >= 0`) | Có (tính từ hai cột nhân quả) | Đo cường độ đột biến so với nền 28 ngày |
 | Khuyến mãi nhân quả | `promo_lag_1` | `onpromotion.shift(1)` (`DOUBLE >= 0`) trong `(store_nbr, family)` | Có (`d-1 <= d`) | Thay thế hoàn toàn biến bị cấm `promo_lead_1` |
 | Khuyến mãi nhân quả | `promo_lag_7` | `onpromotion.shift(7)` (`DOUBLE >= 0`) trong `(store_nbr, family)` | Có (`d-7 <= d`) | Cùng thứ tuần trước |
 
-*Khi ghép sang `X_full_v2`, `features_full.py` tái sử dụng toàn bộ `X_base_v2` và chỉ bổ sung 2 cột `ml_cluster_id` và `anomaly_cnt_28d` được `fit` strictly trên `inner_train` (`<= inner_train_end`).*
+*Chốt số lượng cột `Feature v2`: vì `is_event_clean` **thay thế hoàn toàn** `is_event` thô (xem `v41.features_v2.replaces_v4_columns` trong `config/config.yaml`), **`X_base_v2` gồm đúng `40` cột** (`28 - 1 + 13`). Khi ghép sang **`X_full_v2`**, `features_full.py` tái sử dụng toàn bộ `X_base_v2` và bổ sung 2 cột `ml_cluster_id` cùng `anomaly_cnt_28d` (fit strictly trên `inner_train <= inner_train_end`), tổng cộng **`42` cột**.*
 
 ### 9.3. Danh mục CẤM bổ sung (`v4.1`)
 
@@ -226,6 +226,8 @@ Ngoài các mục bị cấm tại Mục 5, bản `v4.1` khóa cứng thêm 3 đ
 | `2015` | `648.648` | `20,86%` |
 | `2016` | `650.430` | `35,05%` |
 | `2017` | `404.514` | **`45,26%`** |
+
+  *Bằng chứng chọn mốc cắt `early_end = 2014-03-31`:* Kiểm chứng trực tiếp trên `gold.fact_sales_daily` (`is_missing_day = FALSE`) cho thấy toàn bộ giai đoạn **`2013-01-01..2014-03-31`** có chính xác **`0 / 809.028` (`0,00%`)** dòng `onpromotion > 0` (trong khi `2014-04-01..2017-08-15` đạt `611.329 / 2.191.860` = `27,89%`).
 
   Ở **Mốc 2 (`m2_feature_v2`)**, TV1 kiểm thử có/không giảm `sample_weight` (`early_weight ∈ {0,3; 0,4; 0,5}` cho `2013-01-01..2014-03-31` so với `1,0` cho giai đoạn sau). Chỉ giữ `sample_weight` khi thực sự cải thiện `CV Mean RMSLE` trên 5 `outer_val`.
 

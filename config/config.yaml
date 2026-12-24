@@ -141,6 +141,8 @@ v41:
     terremoto_manabi:
       start: "2016-04-16"
       end: "2016-05-16"
+    replaces_v4_columns:
+      - "is_event"
     forbidden_columns:
       - "promo_lead_1"
       - "transactions_day"
