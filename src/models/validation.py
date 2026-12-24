@@ -154,10 +154,21 @@ def _require_v41_cv_section(config: dict[str, Any]) -> dict[str, Any]:
 def get_cv_folds_v41(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the 5 locked v4.1 expanding CV folds in fixed order 0..4.
 
+    Role cutoffs per fold (do NOT add an ambiguous `train_end` key here):
+      - `inner_train_end`: cutoff for early-stopping train split and fitting
+        IsolationForest, KMeans, StandardScaler, OneHotEncoder, CategoricalDtype.
+      - `inner_val_end`: cutoff for 100% Train Refit of that CV fold before
+        scoring `outer_val` (`outer_val_start..outer_val_end`).
+      - `local_test.train_end` (from `get_local_test_split`): cutoff for final
+        100% Train Refit before scoring `local_test`.
+
     Enforces:
       - fixed order: cv_season, cv_recent_1, cv_recent_2, fold_1, fold_2
       - 1-day gaps: inner_train_end -> inner_val_start and inner_val_end -> outer_val_start
       - exact inner_val_days (32d) and horizon_days (16d)
+      - cross-fold expanding window (`prev.train_start == curr.train_start`,
+        `prev.inner_train_end < curr.inner_train_end`, `prev.outer_val_end < curr.outer_val_start`)
+      - when `v41.cv.local_test` is present, `folds[-1].outer_val_end <= local_test.train_end`
       - returns fresh dict copies with ISO date strings so callers cannot mutate config
     """
     cv_cfg = _require_v41_cv_section(config)
@@ -174,6 +185,10 @@ def get_cv_folds_v41(config: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError(f"Expected {len(CV_FOLD_ORDER_V41)} v4.1 CV folds, got {got}")
 
     validated: list[dict[str, Any]] = []
+    prev_t_start: pd.Timestamp | None = None
+    prev_ite: pd.Timestamp | None = None
+    prev_ove: pd.Timestamp | None = None
+
     for idx, (expected_name, fold) in enumerate(zip(CV_FOLD_ORDER_V41, raw_folds)):
         if not isinstance(fold, dict):
             raise ValueError(f"CV fold at index {idx} must be a dict")
@@ -211,6 +226,21 @@ def get_cv_folds_v41(config: dict[str, Any]) -> list[dict[str, Any]]:
                 f"{name}: expected outer_val span {horizon_days}d, got {(ove - ovs).days + 1}d"
             )
 
+        if prev_t_start is not None and t_start != prev_t_start:
+            raise ValueError(
+                f"{name}: expanding CV requires constant train_start ({prev_t_start.date()}), got {t_start.date()}"
+            )
+        if prev_ite is not None and not (prev_ite < ite):
+            raise ValueError(
+                f"{name}: inner_train_end ({ite.date()}) must strictly expand past previous ({prev_ite.date()})"
+            )
+        if prev_ove is not None and not (prev_ove < ovs):
+            raise ValueError(
+                f"{name}: outer_val_start ({ovs.date()}) overlaps previous outer_val_end ({prev_ove.date()})"
+            )
+
+        prev_t_start, prev_ite, prev_ove = t_start, ite, ove
+
         validated.append(
             {
                 "fold_name": str(name),
@@ -224,6 +254,15 @@ def get_cv_folds_v41(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "horizon_days": horizon_days,
             }
         )
+
+    lt = cv_cfg.get("local_test")
+    if isinstance(lt, dict) and "train_end" in lt:
+        lt_train_end = pd.Timestamp(lt["train_end"])
+        last_ove = pd.Timestamp(validated[-1]["outer_val_end"])
+        if last_ove > lt_train_end:
+            raise ValueError(
+                f"Last CV fold outer_val_end ({last_ove.date()}) exceeds local_test.train_end ({lt_train_end.date()})"
+            )
 
     return validated
 
@@ -262,6 +301,22 @@ def get_local_test_split(config: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"local_test: expected test span {horizon_days}d, got {(ev_end - ev_start).days + 1}d"
         )
+
+    # Cross-check against locked v4 splits.local_test when present to prevent silent drift.
+    legacy_splits = config.get("splits") if isinstance(config, dict) else None
+    legacy_lt = legacy_splits.get("local_test") if isinstance(legacy_splits, dict) else None
+    if isinstance(legacy_lt, dict):
+        for key, actual in (
+            ("train_start", t_start),
+            ("train_end", t_end),
+            ("test_start", ev_start),
+            ("test_end", ev_end),
+        ):
+            if key in legacy_lt and pd.Timestamp(legacy_lt[key]) != actual:
+                raise ValueError(
+                    f"local_test.{key} ({actual.date()}) mismatches locked splits.local_test.{key} "
+                    f"({pd.Timestamp(legacy_lt[key]).date()})"
+                )
 
     return {
         "fold_name": name,

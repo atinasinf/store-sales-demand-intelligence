@@ -9,8 +9,10 @@ Provides:
   - StopOnPlateau (counts TrialState.COMPLETE only)
   - fit_lgbm_no_truncation (LightGBM 4.7.0 eval_X/eval_y compatible, auto-doubling cap)
   - fit_catboost_no_truncation (CatBoost 0-indexed best_iteration -> 1-indexed, auto-doubling cap)
+  - is_zero_truncation_verified (accurate cap check for LightGBM and CatBoost)
+  - compute_local_test_refit_trees (strict ceil(mean) over configured 2017 folds)
   - report_and_maybe_prune (cumulative running_mean across fixed fold order 0..k)
-  - calibrate_asymmetric_cqr_log / apply_asymmetric_cqr_log (separate lower/upper OOF tails)
+  - calibrate_asymmetric_cqr_log / apply_asymmetric_cqr_log (exact finite-sample OOF tails)
   - save_tuning_artifact (UTF-8 JSON writer rejecting NaN/Inf)
 """
 
@@ -19,6 +21,9 @@ from __future__ import annotations
 import datetime as dt
 import inspect
 import json
+import math
+import warnings
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +37,20 @@ _LGBM_RESERVED_KEYS: frozenset[str] = frozenset(
     {
         "n_estimators",
         "num_iterations",
+        "num_iteration",
         "num_boost_round",
+        "num_trees",
+        "num_tree",
+        "num_round",
+        "num_rounds",
+        "n_iter",
+        "max_iter",
         "random_state",
         "seed",
         "n_jobs",
         "verbosity",
+        "verbose",
+        "early_stopping",
         "early_stopping_rounds",
         "early_stopping_round",
     }
@@ -88,8 +102,10 @@ def _validate_alpha(alpha: Any, name: str) -> float:
 
 
 def _coerce_finite_1d(arr: Any, name: str) -> np.ndarray:
-    """Convert array-like input to finite 1D float64 numpy array."""
-    out = np.asarray(arr, dtype=np.float64).reshape(-1)
+    """Convert 1D array-like input to finite 1D float64 numpy array (rejects 2D+ matrices)."""
+    out = np.asarray(arr, dtype=np.float64)
+    if out.ndim != 1:
+        raise ValueError(f"{name} must be 1D, got shape {out.shape}")
     if out.size == 0:
         raise ValueError(f"{name} must not be empty")
     if not np.all(np.isfinite(out)):
@@ -122,7 +138,12 @@ class StopOnPlateau:
         ):
             return
         value = float(trial.value)
-        if self.best - value >= self.min_delta:
+        improved = (
+            (self.best - value > 0.0)
+            if self.min_delta == 0.0
+            else (self.best - value >= self.min_delta)
+        )
+        if improved:
             self.best = value
             self.stale = 0
         else:
@@ -181,7 +202,15 @@ def fit_lgbm_no_truncation(
         model.fit(X_inner_tr, y_inner_tr_log, **fit_kwargs)
         raw_best = getattr(model, "best_iteration_", None)
         best_iter = int(raw_best) if raw_best else n_trees
-        if best_iter < n_trees - early_stop or n_trees >= max_trees_cap:
+        if best_iter < n_trees - early_stop:
+            return model, best_iter
+        if n_trees >= max_trees_cap:
+            warnings.warn(
+                f"LightGBM reached max_trees_cap={max_trees_cap} without early stopping "
+                f"(best_iter={best_iter}, early_stop={early_stop}); zero_truncation_verified=False.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return model, best_iter
         n_trees = min(n_trees * 2, int(max_trees_cap))
 
@@ -199,6 +228,11 @@ def fit_catboost_no_truncation(
 
     CatBoost's `get_best_iteration()` is 0-indexed, so this returns `raw_best + 1`
     to match LightGBM's 1-indexed tree count convention.
+
+    Caller note (T030 CatBoost Optuna):
+      - `bagging_temperature` is only valid with `bootstrap_type="Bayesian"`.
+      - `subsample` is only valid with `bootstrap_type="Bernoulli"` or `"MVS"`.
+      - This helper does NOT mutate `params` silently so Optuna logs exact trained params.
     """
     _validate_tree_budget(init_trees, max_trees_cap, early_stop)
     fit_params = {
@@ -221,20 +255,97 @@ def fit_catboost_no_truncation(
         best_iter = (
             int(raw_best) + 1 if raw_best is not None and raw_best >= 0 else n_trees
         )
-        if best_iter < n_trees - early_stop or n_trees >= max_trees_cap:
+        if best_iter < n_trees - early_stop:
+            return model, best_iter
+        if n_trees >= max_trees_cap:
+            warnings.warn(
+                f"CatBoost reached max_trees_cap={max_trees_cap} without early stopping "
+                f"(best_iter={best_iter}, early_stop={early_stop}); zero_truncation_verified=False.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             return model, best_iter
         n_trees = min(n_trees * 2, int(max_trees_cap))
+
+
+def is_zero_truncation_verified(
+    model: Any, best_iter: int, early_stop: int = 100
+) -> bool:
+    """Verify strict `0 < best_iter < tree_budget - early_stop` for LightGBM or CatBoost.
+
+    For CatBoost (`use_best_model=True`), `model.tree_count_` shrinks to `best_iter`,
+    so this always inspects `model.get_param("iterations")` instead of `tree_count_`.
+    """
+    if isinstance(best_iter, bool) or not isinstance(best_iter, (int, np.integer)):
+        raise TypeError(f"best_iter must be an integer, got {best_iter!r}")
+    if isinstance(early_stop, bool) or not isinstance(early_stop, (int, np.integer)) or int(early_stop) <= 0:
+        raise ValueError(f"early_stop must be a positive integer, got {early_stop!r}")
+
+    if isinstance(model, CatBoostRegressor):
+        budget_raw = model.get_param("iterations")
+        if budget_raw is None:
+            raise ValueError("CatBoost model has no 'iterations' parameter set")
+        budget = int(budget_raw)
+    elif hasattr(model, "n_estimators") and model.n_estimators is not None:
+        budget = int(model.n_estimators)
+    elif hasattr(model, "get_param") and model.get_param("iterations") is not None:
+        budget = int(model.get_param("iterations"))
+    else:
+        raise TypeError(
+            f"Unsupported model type {type(model).__name__} for zero-truncation verification"
+        )
+
+    return bool(0 < int(best_iter) < budget - int(early_stop))
+
+
+def compute_local_test_refit_trees(
+    best_iters_by_fold: Mapping[str, int],
+    refit_folds: Sequence[str] = ("cv_recent_2", "fold_1", "fold_2"),
+) -> int:
+    """Compute `ceil(mean(best_iter))` strictly across configured 2017 refit folds.
+
+    Pass `config['v41']['cv']['refit_local_test_folds']` as `refit_folds` to avoid
+    hardcoding. Rejects missing folds or non-positive / non-integer tree counts.
+    """
+    fold_names = tuple(refit_folds)
+    if not fold_names:
+        raise ValueError("refit_folds must not be empty")
+    if len(set(fold_names)) != len(fold_names):
+        raise ValueError(f"refit_folds must not contain duplicates: {fold_names}")
+
+    missing = [name for name in fold_names if name not in best_iters_by_fold]
+    if missing:
+        raise KeyError(f"Missing best_iteration for refit folds: {missing}")
+
+    values: list[int] = []
+    for name in fold_names:
+        raw = best_iters_by_fold[name]
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise TypeError(f"best_iteration for '{name}' must be an int, got {raw!r}")
+        val = int(raw)
+        if val <= 0:
+            raise ValueError(f"best_iteration for '{name}' must be > 0, got {val}")
+        values.append(val)
+
+    return int(math.ceil(float(np.mean(values))))
 
 
 def report_and_maybe_prune(
     trial: optuna.Trial, fold_scores: list[float], fold_idx: int
 ) -> float:
     """Report cumulative running_mean across fixed fold order 0..k for MedianPruner."""
-    if fold_idx < 0:
-        raise ValueError(f"fold_idx must be >= 0, got {fold_idx}")
+    if isinstance(fold_idx, bool) or not isinstance(fold_idx, (int, np.integer)) or int(fold_idx) < 0:
+        raise ValueError(f"fold_idx must be a non-negative integer, got {fold_idx!r}")
     scores = np.asarray(fold_scores, dtype=np.float64)
+    if scores.ndim != 1:
+        raise ValueError(f"fold_scores must be 1D, got shape {scores.shape}")
     if scores.size == 0:
         raise ValueError("fold_scores must not be empty")
+    if int(scores.size) != int(fold_idx) + 1:
+        raise ValueError(
+            f"Expected {int(fold_idx) + 1} cumulative fold_scores for fold_idx={int(fold_idx)}, "
+            f"got {int(scores.size)}"
+        )
     if not np.all(np.isfinite(scores)):
         raise ValueError("fold_scores must not contain NaN or Inf")
 
@@ -252,7 +363,11 @@ def calibrate_asymmetric_cqr_log(
     alpha_low: float = 0.10,
     alpha_high: float = 0.10,
 ) -> tuple[float, float]:
-    """Compute separate lower/upper Asymmetric CQR offsets on OUT-OF-FOLD log1p predictions.
+    """Compute exact finite-sample Asymmetric CQR offsets on OUT-OF-FOLD predictions.
+
+    IMPORTANT: Pass `y_true_oof`, `p10_oof`, and `p90_oof` on the ORIGINAL `sales`
+    scale (after `expm1`), NOT on the `log1p` scale — this function applies `log1p`
+    internally (prevents accidental double-log).
 
     Note: `q_lo` and `q_hi` may be positive (widening an under-covered tail) or
     negative (slightly tightening an over-covered tail) — both are mathematically valid.
@@ -276,11 +391,11 @@ def calibrate_asymmetric_cqr_log(
     s_hi = z_true - z_hi  # > 0 when y_true exceeds P90
 
     n = int(z_true.size)
-    q_lvl_lo = min(float(np.ceil((n + 1) * (1.0 - a_lo)) / n), 1.0)
-    q_lvl_hi = min(float(np.ceil((n + 1) * (1.0 - a_hi)) / n), 1.0)
+    k_lo = min(n, int(math.ceil((n + 1) * (1.0 - a_lo))))
+    k_hi = min(n, int(math.ceil((n + 1) * (1.0 - a_hi))))
 
-    q_lo = float(np.quantile(s_lo, q_lvl_lo, method="higher"))
-    q_hi = float(np.quantile(s_hi, q_lvl_hi, method="higher"))
+    q_lo = float(np.partition(s_lo, k_lo - 1)[k_lo - 1])
+    q_hi = float(np.partition(s_hi, k_hi - 1)[k_hi - 1])
     return q_lo, q_hi
 
 
@@ -291,7 +406,11 @@ def apply_asymmetric_cqr_log(
     q_lo: float,
     q_hi: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Apply (q_lo, q_hi) on log1p scale and sort row-wise to guarantee 0 <= P10 <= P50 <= P90."""
+    """Apply (q_lo, q_hi) on log1p scale and sort row-wise to guarantee 0 <= P10 <= P50 <= P90.
+
+    IMPORTANT: Pass `p10_raw`, `p50_raw`, and `p90_raw` on the ORIGINAL `sales` scale
+    (after `expm1`), NOT on the `log1p` scale.
+    """
     if isinstance(q_lo, bool) or not np.isfinite(q_lo):
         raise ValueError(f"q_lo must be finite, got {q_lo!r}")
     if isinstance(q_hi, bool) or not np.isfinite(q_hi):
