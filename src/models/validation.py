@@ -131,3 +131,143 @@ def pinball_loss(y_true: Any, y_pred: Any, alpha: float) -> float:
     diff = yt - yp_clipped
     q = float(alpha)
     return float(np.mean(np.maximum(q * diff, (q - 1.0) * diff)))
+
+
+# --- ML v4.1 (T005): 5-Fold Expanding Window CV with strict 3-role separation ---
+CV_FOLD_ORDER_V41: tuple[str, ...] = (
+    "cv_season",
+    "cv_recent_1",
+    "cv_recent_2",
+    "fold_1",
+    "fold_2",
+)
+
+
+def _require_v41_cv_section(config: dict[str, Any]) -> dict[str, Any]:
+    """Validate and return config['v41']['cv'] with explicit error messages."""
+    v41 = config.get("v41") if isinstance(config, dict) else None
+    if not isinstance(v41, dict) or not isinstance(v41.get("cv"), dict):
+        raise KeyError("Missing 'v41.cv' configuration section for v4.1 splits")
+    return v41["cv"]
+
+
+def get_cv_folds_v41(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the 5 locked v4.1 expanding CV folds in fixed order 0..4.
+
+    Enforces:
+      - fixed order: cv_season, cv_recent_1, cv_recent_2, fold_1, fold_2
+      - 1-day gaps: inner_train_end -> inner_val_start and inner_val_end -> outer_val_start
+      - exact inner_val_days (32d) and horizon_days (16d)
+      - returns fresh dict copies with ISO date strings so callers cannot mutate config
+    """
+    cv_cfg = _require_v41_cv_section(config)
+    horizon_days = int(cv_cfg["horizon_days"])
+    inner_val_days = int(cv_cfg["inner_val_days"])
+    raw_folds = cv_cfg.get("folds")
+
+    if horizon_days != 16:
+        raise ValueError(f"v4.1 horizon_days must be 16, got {horizon_days}")
+    if inner_val_days != 32:
+        raise ValueError(f"v4.1 inner_val_days must be 32, got {inner_val_days}")
+    if not isinstance(raw_folds, list) or len(raw_folds) != len(CV_FOLD_ORDER_V41):
+        got = 0 if not isinstance(raw_folds, list) else len(raw_folds)
+        raise ValueError(f"Expected {len(CV_FOLD_ORDER_V41)} v4.1 CV folds, got {got}")
+
+    validated: list[dict[str, Any]] = []
+    for idx, (expected_name, fold) in enumerate(zip(CV_FOLD_ORDER_V41, raw_folds)):
+        if not isinstance(fold, dict):
+            raise ValueError(f"CV fold at index {idx} must be a dict")
+        name = fold.get("fold_name")
+        if name != expected_name:
+            raise ValueError(
+                f"CV fold order violation at index {idx}: expected '{expected_name}', got '{name}'"
+            )
+
+        t_start = pd.Timestamp(fold["train_start"])
+        ite = pd.Timestamp(fold["inner_train_end"])
+        ivs = pd.Timestamp(fold["inner_val_start"])
+        ive = pd.Timestamp(fold["inner_val_end"])
+        ovs = pd.Timestamp(fold["outer_val_start"])
+        ove = pd.Timestamp(fold["outer_val_end"])
+
+        if not (t_start < ite):
+            raise ValueError(
+                f"{name}: train_start ({t_start.date()}) must precede inner_train_end ({ite.date()})"
+            )
+        if (ivs - ite).days != 1:
+            raise ValueError(
+                f"{name}: expected 1-day gap inner_train_end -> inner_val_start, got {(ivs - ite).days}"
+            )
+        if (ive - ivs).days + 1 != inner_val_days:
+            raise ValueError(
+                f"{name}: expected inner_val span {inner_val_days}d, got {(ive - ivs).days + 1}d"
+            )
+        if (ovs - ive).days != 1:
+            raise ValueError(
+                f"{name}: expected 1-day gap inner_val_end -> outer_val_start, got {(ovs - ive).days}"
+            )
+        if (ove - ovs).days + 1 != horizon_days:
+            raise ValueError(
+                f"{name}: expected outer_val span {horizon_days}d, got {(ove - ovs).days + 1}d"
+            )
+
+        validated.append(
+            {
+                "fold_name": str(name),
+                "train_start": t_start.strftime("%Y-%m-%d"),
+                "inner_train_end": ite.strftime("%Y-%m-%d"),
+                "inner_val_start": ivs.strftime("%Y-%m-%d"),
+                "inner_val_end": ive.strftime("%Y-%m-%d"),
+                "outer_val_start": ovs.strftime("%Y-%m-%d"),
+                "outer_val_end": ove.strftime("%Y-%m-%d"),
+                "inner_val_days": inner_val_days,
+                "horizon_days": horizon_days,
+            }
+        )
+
+    return validated
+
+
+def get_local_test_split(config: dict[str, Any]) -> dict[str, Any]:
+    """Return validated local_test split dict (train_end=2017-07-30, 16-day eval window)."""
+    cv_cfg = _require_v41_cv_section(config)
+    horizon_days = int(cv_cfg["horizon_days"])
+    lt = cv_cfg.get("local_test")
+    if not isinstance(lt, dict):
+        raise KeyError("Missing 'v41.cv.local_test' configuration section")
+
+    name = str(lt.get("fold_name", "local_test"))
+    if name != "local_test":
+        raise ValueError(f"Expected fold_name='local_test', got '{name}'")
+
+    t_start = pd.Timestamp(lt["train_start"])
+    t_end = pd.Timestamp(lt["train_end"])
+    ev_start = pd.Timestamp(lt["test_start"])
+    ev_end = pd.Timestamp(lt["test_end"])
+    lt_horizon = int(lt.get("horizon_days", horizon_days))
+
+    if lt_horizon != horizon_days or horizon_days != 16:
+        raise ValueError(
+            f"local_test horizon_days mismatch: {lt_horizon} vs {horizon_days}"
+        )
+    if not (t_start < t_end):
+        raise ValueError(
+            f"local_test: train_start ({t_start.date()}) must precede train_end ({t_end.date()})"
+        )
+    if (ev_start - t_end).days != 1:
+        raise ValueError(
+            f"local_test: expected 1-day gap train_end -> test_start, got {(ev_start - t_end).days}"
+        )
+    if (ev_end - ev_start).days + 1 != horizon_days:
+        raise ValueError(
+            f"local_test: expected test span {horizon_days}d, got {(ev_end - ev_start).days + 1}d"
+        )
+
+    return {
+        "fold_name": name,
+        "train_start": t_start.strftime("%Y-%m-%d"),
+        "train_end": t_end.strftime("%Y-%m-%d"),
+        "test_start": ev_start.strftime("%Y-%m-%d"),
+        "test_end": ev_end.strftime("%Y-%m-%d"),
+        "horizon_days": horizon_days,
+    }
