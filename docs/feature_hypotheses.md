@@ -158,3 +158,99 @@ TV3 kiểm tra độc lập trước khi ký. Các ô dưới đây dành cho ng
 | TV1 | Tác giả và đối chứng DS-07 | Đã xác nhận | 2026-12-13 |
 | TV2 | Khả năng triển khai DS-02 và DS-05a | Đã xác nhận | 2026-12-13 |
 | TV3 | Review độc lập QA-09 và khả năng ghép DS-05b | Đã xác nhận (QA-09 Đạt) | 2026-12-13 |
+
+---
+
+## 9. Phụ lục v4.1 · Đặc trưng `Feature v2` & Quy chuẩn Chống rò rỉ Mở rộng
+
+> **Nguồn đồng bộ:** `SS-TSF-2026-V4.1` (`config/config.yaml` mục `v41`, `specs/001-ml-v41-tuning/data-model.md` thực thể `FeatureMatrixV2`, `specs/001-ml-v41-tuning/contracts/ml-pipeline-contracts.md`). Mục 1–8 phía trên (28 cột `X_base`, 30 cột `X_full`, đã duyệt `QA-09` ngày `2026-12-13`) được giữ nguyên hoàn toàn làm đường cơ sở cho **Mốc 0 (`v4` gốc)** và **Mốc 1 (`m1_protocol`)**.
+
+### 9.1. Bối cảnh nâng cấp & Tuyên bố trung thực học thuật
+
+Bộ đặc trưng **`Feature v2`** (áp dụng ở **Mốc 2 — `m2_feature_v2`** và **Mốc 3 — `m3_tuned`**) được thiết kế **sau khi phân tích lỗi của Mốc 0 (`v4` gốc)**. Cụ thể, quá trình phân tích đã quan sát 3 hiện tượng thực tế trên `local_test` của `v4`:
+
+1. Mùa tựu trường tháng 8 của ngành `SCHOOL AND OFFICE SUPPLIES` chưa được mô hình nắm bắt do thiếu độ trễ chu kỳ năm.
+2. Cú sụt cầu vào dịp lễ cuối tuần `12–13/08/2017` khi thiếu cờ ngữ cảnh quanh ngày lễ.
+3. Ngành `CLEANING` bị tụt độ phủ dự báo phân vị xuống `60,19%` (riêng đuôi dưới `P10` là `29,63%`).
+
+**Tuyên bố trung thực bắt buộc:** Kết quả `local_test` của nhánh `v4.1` (`Mốc 1 → Mốc 3`) mang ý nghĩa **kiểm chứng hiệu quả cải tiến sau phân tích lỗi**, tuyệt đối **không** tuyên bố là *"tập kiểm tra mù tuyệt đối lần đầu mở"*. Toàn bộ thực nghiệm chạy theo **bậc thang 4 mốc tách bạch** (`Mốc 0 → Mốc 1 → Mốc 2 → Mốc 3`) để định lượng riêng lợi ích của từng thay đổi:
+
+| Mốc | `feature_version` | Nội dung thay đổi | Mục tiêu đo lường |
+|---|---|---|---|
+| **Mốc 0 (`m0_v4`)** | `v4` (28/30 cột) | Giữ nguyên Đặc tả `v4` gốc + chốt `DS-10/11/12` | Đường cơ sở an toàn (khóa trước `26/12/2026`) |
+| **Mốc 1 (`m1_protocol`)** | `v4` (28/30 cột) | 5-Fold Expanding CV tách 3 vai trò (`inner_train` / `inner_val` `32d` / `outer_val` `16d`), trần `5000` cây, `ES=100`, `Refit` 100% Train | Đo riêng lợi ích của sửa protocol & hết chặn non |
+| **Mốc 2 (`m2_feature_v2`)** | `v2` (mở rộng bên dưới) | Thêm `Feature v2` nhân quả + lọc `pre-opening zeros` CHỈ ở Train từng fold + thử nghiệm `sample_weight` (tham số mô hình mặc định) | Đo riêng lợi ích của đặc trưng mới trước khi tune |
+| **Mốc 3 (`m3_tuned`)** | `v2` (chọn `X_base`/`X_full` theo CV) | Optuna TPE + `Asymmetric CQR` OOF + Ablation 3 seeds `[42, 100, 2026]` | Đo riêng lợi ích siêu tham số & hiệu chỉnh dải rủi ro |
+
+### 9.2. Danh mục đặc trưng bổ sung `Feature v2` (`X_base_v2` & `X_full_v2`)
+
+Tất cả cột dưới đây khớp 1-1 với thực thể `FeatureMatrixV2` trong `specs/001-ml-v41-tuning/data-model.md`. Mọi thao tác `shift`/`rolling` được tính riêng trong từng chuỗi `(store_nbr, family)` trên lưới ngày liên tục (giữ các ngày 25/12 đã bù lịch).
+
+| Nhóm | Tên cột | Công thức & miền giá trị | Biết trước tại mốc `T`? | Ghi chú kỹ thuật |
+|---|---|---|---|---|
+| Chu kỳ năm | `sales_lag_364` | `sales.shift(364)` (`DOUBLE`, nullable năm 2013) | Có (`364 >= 16`) | Cùng thứ năm trước; giữ `NaN` tự nhiên cho GBDT |
+| Chu kỳ năm | `sales_lag_365` | `sales.shift(365)` (`DOUBLE`, nullable năm 2013) | Có (`365 >= 16`) | Cùng ngày lịch năm trước |
+| Chu kỳ năm | `sales_lag_364_roll_mean_14` | `rolling(14, min_periods=1).mean()` trên `sales.shift(364)` (`DOUBLE`, nullable năm 2013) | Có (lùi tối thiểu `364` ngày) | Làm trơn mặt bằng quanh 1 năm trước |
+| Chu kỳ năm | `day_of_year` | Ngày thứ trong năm (`INT [1..366]`) trích trực tiếp từ `date` | Có (lịch ngày `d`) | Bắt nhịp mùa vụ mượt hơn `month` |
+| Quanh ngày lễ | `is_day_before_holiday` | `INT {0, 1}` — bật khi ngày `d+1` có `is_holiday_off = 1` của cùng cửa hàng | Có (lịch lễ đã biết tại `T`) | Bắt sức mua gom hàng trước ngày nghỉ |
+| Quanh ngày lễ | `is_day_after_holiday` | `INT {0, 1}` — bật khi ngày `d-1` có `is_holiday_off = 1` của cùng cửa hàng | Có (lịch lễ đã biết tại `T`) | Bắt nhịp sụt/hồi sau ngày nghỉ |
+| Quanh ngày lễ | `is_holiday_weekend` | `INT {0, 1}` — bật cho Thứ Bảy/Chủ Nhật liền sau Thứ Sáu nghỉ lễ hoặc liền trước Thứ Hai nghỉ lễ | Có (lịch lễ đã biết tại `T`) | Xử lý kịch bản cầu lễ cuối tuần như `12–13/08/2017` |
+| Làm sạch sự kiện | `is_event_clean` | `INT {0, 1}` — **thay thế hoàn toàn** `is_event` thô trong `X_base_v2` (đã loại đúng **31 ngày** động đất `Terremoto Manabi`, `2016-04-16..2016-05-16` theo `bronze.holidays_events.description`) | Có (đã tách biến cố bất ngờ) | Đã kiểm chứng trên DuckDB: `31` ngày/dòng duy nhất; không giữ song song `is_event` thô |
+| Khuyến mãi nhân quả | `promo_roll_mean_7` | `rolling(7, min_periods=1).mean()` trên `onpromotion` (`DOUBLE >= 0`, đến hết ngày `d`) | Có (kế hoạch `onpromotion` đến `d`) | Đo mật độ khuyến mãi ngắn hạn 1 tuần |
+| Khuyến mãi nhân quả | `promo_roll_mean_28` | `rolling(28, min_periods=1).mean()` trên `onpromotion` (`DOUBLE >= 0`, đến hết ngày `d`) | Có (kế hoạch `onpromotion` đến `d`) | Đo mặt bằng khuyến mãi nền 4 tuần |
+| Khuyến mãi nhân quả | `promo_ratio_28d` | `onpromotion / (promo_roll_mean_28 + 1e-6)` (`DOUBLE >= 0`) | Có (tính từ hai cột nhân quả) | Đo cường độ đột biến so với nền 28 ngày |
+| Khuyến mãi nhân quả | `promo_lag_1` | `onpromotion.shift(1)` (`DOUBLE >= 0`) trong `(store_nbr, family)` | Có (`d-1 <= d`) | Thay thế hoàn toàn biến bị cấm `promo_lead_1` |
+| Khuyến mãi nhân quả | `promo_lag_7` | `onpromotion.shift(7)` (`DOUBLE >= 0`) trong `(store_nbr, family)` | Có (`d-7 <= d`) | Cùng thứ tuần trước |
+
+*Chốt số lượng cột `Feature v2`: vì `is_event_clean` **thay thế hoàn toàn** `is_event` thô (xem `v41.features_v2.replaces_v4_columns` trong `config/config.yaml`), **`X_base_v2` gồm đúng `40` cột** (`28 - 1 + 13`). Khi ghép sang **`X_full_v2`**, `features_full.py` tái sử dụng toàn bộ `X_base_v2` và bổ sung 2 cột `ml_cluster_id` cùng `anomaly_cnt_28d` (fit strictly trên `inner_train <= inner_train_end`), tổng cộng **`42` cột**.*
+
+### 9.3. Danh mục CẤM bổ sung (`v4.1`)
+
+Ngoài các mục bị cấm tại Mục 5, bản `v4.1` khóa cứng thêm 3 điều cấm sau:
+
+1. **CẤM `promo_lead_1` (`onpromotion.shift(-1)`):** Tệp `test.csv` Kaggle (`16/08–31/08/2017`) chỉ phủ đến `T+16`, hoàn toàn **không có** `onpromotion` của ngày `T+17` (`01/09/2017`). Dùng `shift(-1)` trên toàn bảng lịch sử khiến ngày cuối của `fold_1`/`fold_2` nhìn lén sang `T+17` trong khi `local_test` và kỳ Kaggle bị thiếu biên.
+2. **CẤM tính `first_positive_sale_date` toàn cục `2013–2017` hoặc lọc `pre-opening zeros` trên Validation/Test:** Mọi khối `inner_val` (`57.024` dòng), `outer_val` (`28.512` dòng) và `local_test` (`28.512` dòng) phải giữ nguyên đủ lưới 100%.
+3. **CẤM fit bộ biến đổi nội bộ trên `inner_val`:** Trong 5-Fold Expanding CV, `IsolationForest`, `KMeans`, `StandardScaler`, `OneHotEncoder` và `CategoricalDtype` **bắt buộc `fit` CHỈ trên `inner_train` (`<= inner_train_end`)**, không được dùng bất kỳ dòng nào của `inner_val` (`32d`) hay `outer_val` (`16d`).
+
+### 9.4. Quy tắc lọc `pre-opening zeros` & thử nghiệm `sample_weight` (CHỈ trong Train từng fold)
+
+- **Cách diễn đạt chuẩn:** Trong báo cáo/slide dùng cụm *"ngày trước lần phát sinh bán dương đầu tiên"*, không khẳng định chắc chắn đó là ngày khai trương cửa hàng.
+- **Lọc theo từng fold:** Tính `first_positive_sale_date` (`DATE`, nullable) **CHỈ trong `train_df` của fold đang xét**. Trên tập Train `local_test` (`<= 2017-07-30`), kiểm chứng thực tế trên DuckDB có `222.552 / 2.979.504` dòng lưới (`7,47%`) nằm trước mốc bán dương đầu tiên của cửa hàng. Các dòng này vẫn được **giữ nguyên trong lưới** để tính `lag`/lịch liên tục, chỉ bị loại khỏi hàm mất mát lúc `fit`.
+- **Ngoại lệ bắt buộc cho cửa hàng `0` bán dương trong fold:** Nếu một cửa hàng chưa phát sinh bất kỳ ngày `sales > 0` nào trong `train_df` của fold đó (`first_positive_sale_date IS NULL`), **bắt buộc giữ lại 100% dòng bằng 0** của cửa hàng để `store_nbr` không biến mất khỏi `CategoricalDtype` và mô hình học đúng trạng thái bằng 0. Ví dụ đã kiểm chứng trên DuckDB: **`CH #52`** có ngày bán dương đầu tiên là **`2017-04-20`**, nên ở fold `cv_season` (`inner_train <= 2016-06-28`) phải giữ toàn bộ dòng của `CH #52`.
+- **Thử nghiệm trọng số suy giảm theo thời gian (`sample_weight`):** Đối chiếu thực tế trên `gold.fact_sales_daily` (lọc `is_missing_day = FALSE`) cho thấy tỷ lệ dòng có `onpromotion > 0` tăng mạnh theo thời gian:
+
+| Năm | Tổng dòng quan sát | Tỷ lệ `onpromotion > 0` |
+|---|---|---|
+| `2013` | `648.648` | **`0,00%`** |
+| `2014` | `648.648` | `10,02%` |
+| `2015` | `648.648` | `20,86%` |
+| `2016` | `650.430` | `35,05%` |
+| `2017` | `404.514` | **`45,26%`** |
+
+  *Bằng chứng chọn mốc cắt `early_end = 2014-03-31`:* Kiểm chứng trực tiếp trên `gold.fact_sales_daily` (`is_missing_day = FALSE`) cho thấy toàn bộ giai đoạn **`2013-01-01..2014-03-31`** có chính xác **`0 / 809.028` (`0,00%`)** dòng `onpromotion > 0` (trong khi `2014-04-01..2017-08-15` đạt `611.329 / 2.191.860` = `27,89%`).
+
+  Ở **Mốc 2 (`m2_feature_v2`)**, TV1 kiểm thử có/không giảm `sample_weight` (`early_weight ∈ {0,3; 0,4; 0,5}` cho `2013-01-01..2014-03-31` so với `1,0` cho giai đoạn sau). Chỉ giữ `sample_weight` khi thực sự cải thiện `CV Mean RMSLE` trên 5 `outer_val`.
+
+### 9.5. Quy tắc xử lý `NaN` năm 2013 của `sales_lag_364` cho Ridge (`DS-06`)
+
+`sales_lag_364` và `sales_lag_365` tạo `NaN` trên toàn bộ năm `2013`. LightGBM và CatBoost xử lý `NaN` tự nhiên, nhưng `SimpleImputer(median)` trong Pipeline của Ridge sẽ nhồi giá trị trung vị cả chuỗi vào toàn bộ năm `2013` làm méo hệ số tuyến tính. Do đó:
+
+- **Mặc định an toàn:** Giữ `baseline_ridge.py` trên **`X_base` chuẩn** (không có `sales_lag_364`) làm mốc tuyến tính sạch.
+- **Nếu mở rộng thử Ridge với `Feature v2`:** Bắt buộc cắt dữ liệu huấn luyện Ridge từ **`2014-01-01`** trở đi.
+
+### 9.6. Kiểm chứng chống rò rỉ mở rộng & Ký duyệt Phụ lục `v4.1`
+
+- **`T009` (`tests/test_no_leakage.py`):** Bổ sung Perturbation Test cho `build_full_features` (`X_full` bất biến từng bit khi làm nhiễu `sales` ở Val/Test).
+- **`T023` (`tests/test_no_leakage.py`):** Mở rộng Perturbation Test cho `X_base_v2` và `X_full_v2`; assert vắng mặt `promo_lead_1`; assert `first_positive_sale_date` tính riêng trong Train từng fold và giữ lại `CH #52` ở `cv_season`; assert `outer_val` và `local_test` giữ đủ `28.512` dòng.
+
+**Danh sách rà soát độc lập của TV3 (Phụ lục `v4.1` — `T003`):**
+
+- [ ] Đối chiếu từng cột ở mục 9.2 khớp 1-1 với `FeatureMatrixV2` (`specs/001-ml-v41-tuning/data-model.md`).
+- [ ] Xác nhận mọi biến `Feature v2` đều nhân quả tại mốc `T` (`horizon = 16`) và đã cấm tường minh `promo_lead_1`.
+- [ ] Xác nhận quy tắc lọc `pre-opening zeros` CHỈ áp dụng ở Train từng fold (giữ cửa hàng 0 bán dương như `CH #52` ở `cv_season`).
+- [ ] Xác nhận tuyên bố trung thực hậu phân tích lỗi `v4` và quy tắc xử lý `NaN` năm `2013` cho Ridge rõ ràng, nhất quán.
+
+| Thành viên | Trách nhiệm | Xác nhận | Ngày duyệt |
+|---|---|---|---|
+| TV1 | Tác giả Phụ lục `v4.1` (`T003`) | Đã soạn thảo | 2026-12-24 |
+| TV3 | Review độc lập chống rò rỉ Phụ lục `v4.1` | Chờ duyệt | — |
