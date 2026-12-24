@@ -52,3 +52,133 @@ unsupervised:
 quantiles:
   alphas: [0.10, 0.50, 0.90]
   scope_file: "config/core_families.json"  # Chốt tại DA-02
+
+# ==============================================================================
+# ML v4.1 Upgrade Configuration (SS-TSF-2026-V4.1 — Updated 2026-12-24)
+# Owner: TV1 (DE-01 / T001, T002) | Reviewer: TV2
+# Precedence Rule: Mốc 0 (v4 gốc) dùng các khối gốc phía trên; Mốc 1-3 đọc khối v41.
+#
+# Python 3.11 Verification Step (T001 — bắt buộc đồng nhất trên máy TV1, TV2, TV3):
+#   1. python --version                           -> phải là Python 3.11.x
+#   2. pip install -r requirements.txt            (hoặc uv pip install -r requirements.txt)
+#   3. pip install -r requirements-tuning.txt     (hoặc uv pip install -r requirements-tuning.txt)
+#   4. python -c "import sys, optuna; assert sys.version_info[:2] == (3, 11); print(sys.version, optuna.__version__)"
+# ==============================================================================
+v41:
+  project_id: "SS-TSF-2026-V4.1"
+  spec_version: "4.1"
+  environment:
+    python_version: "3.11"
+    base_requirements: "requirements.txt"
+    tuning_requirements: "requirements-tuning.txt"
+    verify_command: 'python -c "import sys, optuna; assert sys.version_info[:2] == (3, 11), sys.version; print(optuna.__version__)"'
+
+  milestones:
+    active: "m0_v4"
+    allowed: ["m0_v4", "m1_protocol", "m2_feature_v2", "m3_tuned"]
+    feature_version_by_milestone:
+      m0_v4: "v4"
+      m1_protocol: "v4"
+      m2_feature_v2: "v2"
+      m3_tuned: "v2"
+
+  cv:
+    horizon_days: 16                  # FoldSplitV41.horizon_days (khóa cứng khớp test.csv)
+    inner_val_days: 32                # FoldSplitV41.inner_val_days (CHỈ dùng cho early_stopping)
+    early_stopping_rounds: 100
+    init_trees: 5000
+    max_trees_cap: 20000
+    refit_local_test_folds: ["cv_recent_2", "fold_1", "fold_2"]
+    folds:                            # Thứ tự cố định 0..4 cho MedianPruner running_mean
+      - fold_name: "cv_season"
+        train_start: "2013-01-01"
+        inner_train_end: "2016-06-28"
+        inner_val_start: "2016-06-29"
+        inner_val_end: "2016-07-30"
+        outer_val_start: "2016-07-31"
+        outer_val_end: "2016-08-15"
+      - fold_name: "cv_recent_1"
+        train_start: "2013-01-01"
+        inner_train_end: "2017-04-25"
+        inner_val_start: "2017-04-26"
+        inner_val_end: "2017-05-27"
+        outer_val_start: "2017-05-28"
+        outer_val_end: "2017-06-12"
+      - fold_name: "cv_recent_2"
+        train_start: "2013-01-01"
+        inner_train_end: "2017-05-11"
+        inner_val_start: "2017-05-12"
+        inner_val_end: "2017-06-12"
+        outer_val_start: "2017-06-13"
+        outer_val_end: "2017-06-28"
+      - fold_name: "fold_1"
+        train_start: "2013-01-01"
+        inner_train_end: "2017-05-27"
+        inner_val_start: "2017-05-28"
+        inner_val_end: "2017-06-28"
+        outer_val_start: "2017-06-29"
+        outer_val_end: "2017-07-14"
+      - fold_name: "fold_2"
+        train_start: "2013-01-01"
+        inner_train_end: "2017-06-12"
+        inner_val_start: "2017-06-13"
+        inner_val_end: "2017-07-14"
+        outer_val_start: "2017-07-15"
+        outer_val_end: "2017-07-30"
+    local_test:
+      fold_name: "local_test"
+      train_start: "2013-01-01"
+      train_end: "2017-07-30"
+      test_start: "2017-07-31"
+      test_end: "2017-08-15"
+      horizon_days: 16
+
+  features_v2:
+    sales_yearly_lags: [364, 365]
+    sales_yearly_roll_window: 14
+    promo_roll_windows: [7, 28]
+    promo_lags: [1, 7]
+    terremoto_manabi:
+      start: "2016-04-16"
+      end: "2016-05-16"
+    forbidden_columns:
+      - "promo_lead_1"
+      - "transactions_day"
+      - "is_anomaly_day"
+      - "dcoilwtico_ffill"
+      - "is_missing_day"
+    pre_opening_filter:
+      train_only: true
+      keep_zero_positive_stores: true
+    time_decay_weight:
+      enabled: false
+      early_start: "2013-01-01"
+      early_end: "2014-03-31"
+      early_weight_candidates: [0.3, 0.4, 0.5]
+
+  unsupervised_v41:
+    isolation_forest:
+      n_estimators: 500
+      max_samples_candidates: [256, 512]
+      contamination_candidates: [0.005, 0.01, 0.02, 0.03]
+    kmeans:
+      k_candidates: [3, 4, 5, 6]
+      n_init: 100
+      min_cluster_size: 4
+
+  tuning:
+    seed: 42
+    lgbm_trials: 60
+    lgbm_plateau_patience: 15
+    catboost_trials: 45
+    catboost_plateau_patience: 12
+    quantile_trials_per_alpha: 35
+    plateau_min_delta: 0.0005
+    ridge_alpha_logspace:
+      start_exp: -2
+      stop_exp: 5
+      num: 15
+    cqr:
+      method: "asymmetric_log1p_oof"
+      alpha_low: 0.10
+      alpha_high: 0.10
