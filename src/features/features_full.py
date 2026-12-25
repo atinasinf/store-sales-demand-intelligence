@@ -26,13 +26,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.features.anomaly import (  # noqa: E402
+    build_anomaly_feature_for_cutoff,
     build_lagged_anomaly_feature,
     fit_train_anomalies,
 )
-from src.features.clustering import fit_fold_clusters  # noqa: E402
+from src.features.clustering import (  # noqa: E402
+    fit_fold_clusters,
+    fit_store_clusters_for_cutoff,
+)
 from src.features.features_base import (  # noqa: E402
     BASE_FEATURE_COLUMNS,
+    BASE_FEATURE_COLUMNS_V2,
     build_base_features,
+    get_base_columns,
 )
 
 UNSUPERVISED_FEATURE_COLUMNS: list[str] = [
@@ -43,22 +49,36 @@ FULL_FEATURE_COLUMNS: list[str] = [
     *BASE_FEATURE_COLUMNS,
     *UNSUPERVISED_FEATURE_COLUMNS,
 ]
+FULL_FEATURE_COLUMNS_V2: list[str] = [
+    *BASE_FEATURE_COLUMNS_V2,
+    *UNSUPERVISED_FEATURE_COLUMNS,
+]
 FORBIDDEN_COLUMNS: set[str] = {
     "is_anomaly_day",
     "transactions",
     "transactions_day",
     "dcoilwtico_ffill",
     "orig_cluster_kaggle",
+    "promo_lead_1",
 }
 
 
-def build_full_features(
+def get_full_columns(feature_version: str = "v4") -> list[str]:
+    """Return ordered full feature column list for `v4` (30 cols) or `v2` (42 cols)."""
+    if feature_version == "v4":
+        return FULL_FEATURE_COLUMNS.copy()
+    if feature_version == "v2":
+        return FULL_FEATURE_COLUMNS_V2.copy()
+    raise ValueError(f"Unsupported feature_version={feature_version!r}")
+
+
+def _build_full_features_legacy_v4(
     df: pd.DataFrame,
     cfg: dict[str, Any],
     split_name: str,
     base_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Build leak-free `X_full` (30 features) retaining `date` and `sales` for splits."""
+    """Legacy v4 path: build `X_full` (30 cols) from `cfg['splits'][split_name]`."""
     splits = cfg.get("splits", {})
     if split_name not in splits:
         valid_names = ", ".join(sorted(splits))
@@ -82,12 +102,10 @@ def build_full_features(
     n_init = int(km_cfg["n_init"])
     min_cluster_size = int(km_cfg["min_cluster_size"])
 
-    # 1. Reuse DS-05a base features (28 cols) cleanly without duplicating lag/rolling logic
     work_base = build_base_features(df, cfg) if base_df is None else base_df.copy()
     n_rows_base = len(work_base)
     orig_index = work_base.index
 
-    # 2. Slice STRICT Train window (date <= train_end) before fitting unsupervised models
     dates_ts = pd.to_datetime(df["date"])
     train_mask = (dates_ts >= train_start) & (dates_ts <= train_end)
     train_df = df.loc[train_mask]
@@ -96,7 +114,6 @@ def build_full_features(
         f"TIME ORDER VIOLATION: Train data exceeds {train_end.date()} for '{split_name}'"
     )
 
-    # 3. Fit DS-02 IsolationForest on Train only -> lag 16d + 28d rolling on full grid
     train_flags = fit_train_anomalies(
         train_df,
         contamination=contamination,
@@ -123,7 +140,6 @@ def build_full_features(
     )
     full_df.drop(columns=["_merge_date"], inplace=True)
 
-    # 4. Fit DS-03 K-Means on Train only -> map ml_cluster_id by store_nbr
     cluster_res = fit_fold_clusters(
         train_df=train_df,
         k_candidates=k_candidates,
@@ -139,13 +155,11 @@ def build_full_features(
         validate="many_to_one",
     )
 
-    # Restore exact base row alignment and enforce clean dtypes/schema
     full_df.index = orig_index
     full_df["ml_cluster_id"] = full_df["ml_cluster_id"].astype(np.int64)
     full_df["anomaly_cnt_28d"] = full_df["anomaly_cnt_28d"].astype(float)
     full_df = full_df[["date", "sales", *FULL_FEATURE_COLUMNS]]
 
-    # 5. Mandatory integrity & anti-leakage assertions
     assert len(full_df) == n_rows_base, (
         f"Row count mismatch after unsupervised joins: base={n_rows_base}, full={len(full_df)}"
     )
@@ -169,9 +183,152 @@ def build_full_features(
     return full_df
 
 
-def split_xy(full_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Separate model feature matrix `X_full` (30 cols) and target `y` (`sales`)."""
-    return full_df[FULL_FEATURE_COLUMNS].copy(), full_df["sales"].copy()
+def build_full_features(
+    df: pd.DataFrame,
+    fit_end_date: Any = None,
+    config: Any = None,
+    feature_version: str = "v4",
+    contamination: float | None = None,
+    n_estimators_if: int = 500,
+    n_init_km: int = 100,
+    *,
+    cfg: dict[str, Any] | None = None,
+    split_name: str | None = None,
+    base_df: pd.DataFrame | None = None,
+    score_end_date: Any = None,
+    max_samples_if: int | float | str = 256,
+) -> pd.DataFrame:
+    """Build leak-free `X_full` supporting both v4.1 cutoff API and legacy v4 split API.
+
+    v4.1 contract (T019):
+      `build_full_features(df, fit_end_date, config, feature_version='v4'|'v2', ...)`
+      Fits IsolationForest (T017) and KMeans (T018) strictly on `date <= fit_end_date`
+      (`inner_train_end` during CV/ES, `inner_val_end` during CV Refit, or
+      `local_test.train_end` during final Refit). Pass `score_end_date=inner_val_end`
+      during CV/ES so `outer_val` receives full anomaly history without refitting on
+      `inner_val`.
+
+    Legacy v4 compatibility:
+      `build_full_features(df, cfg, split_name, base_df=...)`
+    """
+    # Legacy v4 call signature detection: second positional arg is config dict.
+    if isinstance(fit_end_date, dict):
+        legacy_cfg = fit_end_date
+        legacy_split = config if isinstance(config, str) else split_name
+        if not isinstance(legacy_split, str):
+            raise ValueError("Legacy build_full_features(df, cfg, split_name) requires split_name")
+        return _build_full_features_legacy_v4(df, legacy_cfg, legacy_split, base_df=base_df)
+
+    if fit_end_date is None:
+        raise ValueError("fit_end_date must be provided for v4.1 build_full_features")
+    if config is not None and cfg is not None:
+        raise ValueError("Supply either config or cfg, not both")
+    cfg_dict = config if config is not None else cfg
+    if not isinstance(cfg_dict, dict):
+        raise ValueError("Missing config dictionary for v4.1 build_full_features")
+
+    base_cols = get_base_columns(feature_version)
+    full_cols = get_full_columns(feature_version)
+    expected_n_cols = len(full_cols)
+
+    horizon = int(cfg_dict["forecast"]["horizon"])
+    seed = int(cfg_dict.get("v41", {}).get("tuning", {}).get("seed", cfg_dict["project"]["random_seed"]))
+    iso_cfg = cfg_dict["unsupervised"]["isolation_forest"]
+    lag_window_days = int(iso_cfg["lag_window_days"])
+    contam = float(iso_cfg["contamination"]) if contamination is None else float(contamination)
+    km_cfg = (
+        cfg_dict.get("v41", {})
+        .get("unsupervised_v41", {})
+        .get("kmeans", cfg_dict["unsupervised"]["kmeans"])
+    )
+    k_candidates = [int(k) for k in km_cfg["k_candidates"]]
+    min_cluster_size = int(km_cfg["min_cluster_size"])
+
+    if base_df is None:
+        work_base = build_base_features(df, cfg_dict, feature_version=feature_version)
+    else:
+        work_base = base_df.copy()
+        missing_base = [c for c in ("date", "sales", *base_cols) if c not in work_base.columns]
+        if missing_base:
+            raise KeyError(
+                f"Provided base_df is missing columns for feature_version='{feature_version}': "
+                f"{missing_base}"
+            )
+
+    n_rows_base = len(work_base)
+    orig_index = work_base.index
+
+    # Fit IsolationForest strictly on `date <= fit_end_date`; optionally score through `score_end_date`.
+    anomaly_feat = build_anomaly_feature_for_cutoff(
+        df=df,
+        fit_end_date=fit_end_date,
+        horizon=horizon,
+        window=lag_window_days,
+        contamination=contam,
+        n_estimators=int(n_estimators_if),
+        max_samples=max_samples_if,
+        random_state=seed,
+        score_end_date=score_end_date,
+    ).rename(columns={"date": "_merge_date"})
+    anomaly_feat["_merge_date"] = pd.to_datetime(anomaly_feat["_merge_date"]).dt.normalize()
+
+    work_base["_merge_date"] = pd.to_datetime(work_base["date"]).dt.normalize()
+    full_df = work_base.merge(
+        anomaly_feat[["store_nbr", "_merge_date", "anomaly_cnt_28d"]],
+        on=["store_nbr", "_merge_date"],
+        how="left",
+        validate="many_to_one",
+    )
+    full_df.drop(columns=["_merge_date"], inplace=True)
+
+    # Fit StandardScaler + KMeans strictly on `date <= fit_end_date`.
+    cluster_map, _ = fit_store_clusters_for_cutoff(
+        df=df,
+        fit_end_date=fit_end_date,
+        k_candidates=k_candidates,
+        n_init=int(n_init_km),
+        min_cluster_size=min_cluster_size,
+        random_state=seed,
+    )
+    full_df = full_df.merge(
+        cluster_map,
+        on="store_nbr",
+        how="left",
+        validate="many_to_one",
+    )
+
+    full_df.index = orig_index
+    full_df["ml_cluster_id"] = full_df["ml_cluster_id"].astype(np.int64)
+    full_df["anomaly_cnt_28d"] = full_df["anomaly_cnt_28d"].astype(float)
+    full_df = full_df[["date", "sales", *full_cols]]
+
+    assert len(full_df) == n_rows_base, (
+        f"Row count mismatch after unsupervised joins: base={n_rows_base}, full={len(full_df)}"
+    )
+    assert full_df.index.equals(orig_index), "Row index alignment broken in build_full_features!"
+    assert int(full_df["anomaly_cnt_28d"].isna().sum()) == 0, (
+        "NaN values detected in `anomaly_cnt_28d`!"
+    )
+    assert int(full_df["ml_cluster_id"].isna().sum()) == 0, (
+        "NaN values detected in `ml_cluster_id`!"
+    )
+    assert len(full_cols) == expected_n_cols
+    assert FORBIDDEN_COLUMNS.isdisjoint(full_cols), (
+        f"Forbidden column detected in FULL_FEATURE_COLUMNS ({feature_version})!"
+    )
+    assert FORBIDDEN_COLUMNS.isdisjoint(full_df.columns), (
+        "Forbidden column detected in build_full_features output!"
+    )
+
+    return full_df
+
+
+def split_xy(
+    full_df: pd.DataFrame, feature_version: str = "v4"
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Separate model feature matrix `X_full` (`v4` 30 cols or `v2` 42 cols) and target `y`."""
+    cols = get_full_columns(feature_version)
+    return full_df[cols].copy(), full_df["sales"].copy()
 
 
 def main() -> None:
