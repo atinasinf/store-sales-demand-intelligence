@@ -382,3 +382,527 @@ def test_perturbation_full_features_no_leakage() -> None:
         per_store = X1.groupby("store_nbr")["ml_cluster_id"].nunique()
         assert len(per_store) == 54 and per_store.eq(1).all()
 
+
+# --- Part 3 (ML v4.1 / T023): 5-Fold Expanding CV, Feature v2 & Internal Cutoff Anti-Leakage ---
+from src.features.features_base import (  # noqa: E402
+    BASE_FEATURE_COLUMNS_V2,
+    build_train_filter_and_weights,
+    get_base_columns,
+)
+from src.features.features_full import (  # noqa: E402
+    FULL_FEATURE_COLUMNS_V2,
+    get_full_columns,
+)
+from src.models.validation import (  # noqa: E402
+    CV_FOLD_ORDER_V41,
+    get_cv_folds_v41,
+    get_local_test_split,
+)
+
+V2_EXPECTED_ADDED_COLUMNS: tuple[str, ...] = (
+    "sales_lag_364",
+    "sales_lag_365",
+    "sales_lag_364_roll_mean_14",
+    "day_of_year",
+    "is_day_before_holiday",
+    "is_day_after_holiday",
+    "is_holiday_weekend",
+    "is_event_clean",
+    "promo_roll_mean_7",
+    "promo_roll_mean_28",
+    "promo_ratio_28d",
+    "promo_lag_1",
+    "promo_lag_7",
+)
+V2_PROMO_COLUMNS: tuple[str, ...] = (
+    "promo_roll_mean_7",
+    "promo_roll_mean_28",
+    "promo_ratio_28d",
+    "promo_lag_1",
+    "promo_lag_7",
+)
+
+
+def _extract_sales_lag_days(col: str) -> int:
+    """Parse leading lag integer from names like `sales_lag_16` or `sales_lag_364_roll_mean_14`."""
+    return int(col.removeprefix("sales_lag_").split("_", 1)[0])
+
+
+def test_v41_cv_folds_and_local_test_row_counts_on_parquet() -> None:
+    """Verify v4.1 5-fold CV and local_test preserve 1-day gaps, 32d/16d spans, and 28,512 eval rows."""
+    cfg = load_config(CONFIG_PATH)
+    horizon = int(cfg["v41"]["cv"]["horizon_days"])
+    inner_val_days = int(cfg["v41"]["cv"]["inner_val_days"])
+    assert horizon == 16
+    assert inner_val_days == 32
+
+    df = pd.read_parquet(PARQUET_PATH, columns=["date", "store_nbr", "family"])
+    dates_ts = pd.to_datetime(df["date"]).dt.normalize()
+    expected_eval_rows = horizon * 54 * 33  # 28,512 rows per 16-day block
+
+    cv_folds = get_cv_folds_v41(cfg)
+    assert tuple(f["fold_name"] for f in cv_folds) == CV_FOLD_ORDER_V41
+
+    prev_outer_end: pd.Timestamp | None = None
+    for fold in cv_folds:
+        assert "train_end" not in fold, f"Ambiguous key 'train_end' in CV fold {fold['fold_name']}"
+        ite = pd.Timestamp(fold["inner_train_end"])
+        ivs = pd.Timestamp(fold["inner_val_start"])
+        ive = pd.Timestamp(fold["inner_val_end"])
+        ovs = pd.Timestamp(fold["outer_val_start"])
+        ove = pd.Timestamp(fold["outer_val_end"])
+
+        assert (ivs - ite).days == 1
+        assert (ive - ivs).days + 1 == inner_val_days
+        assert (ovs - ive).days == 1
+        assert (ove - ovs).days + 1 == horizon
+
+        inner_val_mask = (dates_ts >= ivs) & (dates_ts <= ive)
+        outer_val_mask = (dates_ts >= ovs) & (dates_ts <= ove)
+        assert int(dates_ts[inner_val_mask].nunique()) == inner_val_days
+        assert int(dates_ts[outer_val_mask].nunique()) == horizon
+
+        outer_df = df.loc[outer_val_mask]
+        assert len(outer_df) == expected_eval_rows, fold["fold_name"]
+        assert not outer_df.duplicated(subset=["date", "store_nbr", "family"]).any()
+
+        if prev_outer_end is not None:
+            assert prev_outer_end < ovs
+        prev_outer_end = ove
+
+    lt = get_local_test_split(cfg)
+    lt_train_end = pd.Timestamp(lt["train_end"])
+    lt_start = pd.Timestamp(lt["test_start"])
+    lt_end = pd.Timestamp(lt["test_end"])
+    assert (lt_start - lt_train_end).days == 1
+    assert (lt_end - lt_start).days + 1 == horizon
+
+    lt_mask = (dates_ts >= lt_start) & (dates_ts <= lt_end)
+    lt_df = df.loc[lt_mask]
+    assert int(dates_ts[lt_mask].nunique()) == horizon
+    assert len(lt_df) == expected_eval_rows
+    assert not lt_df.duplicated(subset=["date", "store_nbr", "family"]).any()
+
+
+def test_v2_feature_schemas_and_forbidden_columns() -> None:
+    """Verify X_base_v2 (40 cols) and X_full_v2 (42 cols) ban promo_lead_1 and enforce lags >= 16."""
+    cfg = load_config(CONFIG_PATH)
+    horizon = int(cfg["forecast"]["horizon"])
+
+    base_v2 = get_base_columns("v2")
+    full_v2 = get_full_columns("v2")
+    assert base_v2 == BASE_FEATURE_COLUMNS_V2
+    assert full_v2 == FULL_FEATURE_COLUMNS_V2
+    assert len(base_v2) == len(set(base_v2)) == 40
+    assert len(full_v2) == len(set(full_v2)) == 42
+    assert full_v2 == [*base_v2, *UNSUPERVISED_FEATURE_COLUMNS]
+
+    for col in V2_EXPECTED_ADDED_COLUMNS:
+        assert col in base_v2
+        assert col in full_v2
+
+    cfg_forbidden = set(cfg["v41"]["features_v2"]["forbidden_columns"])
+    assert "promo_lead_1" in cfg_forbidden
+    forbidden = (
+        FULL_FORBIDDEN_COLUMNS
+        | cfg_forbidden
+        | {"promo_lead_1", "is_event", "is_missing_day", "sales", "date"}
+    )
+    assert forbidden.isdisjoint(base_v2)
+    assert forbidden.isdisjoint(full_v2)
+
+    for col in full_v2:
+        if col.startswith("sales_lag_"):
+            assert _extract_sales_lag_days(col) >= horizon, f"Unsafe lag column: {col}"
+        elif col.startswith("oil_lag"):
+            assert int(col.removeprefix("oil_lag")) >= horizon, f"Unsafe oil lag column: {col}"
+
+
+def test_train_filter_and_weights_store52_cv_season_and_causal_bounds() -> None:
+    """Verify Train-only pre-opening filter keeps Store 52 in cv_season and applies time-decay weights."""
+    cfg = load_config(CONFIG_PATH)
+    cv_folds = {f["fold_name"]: f for f in get_cv_folds_v41(cfg)}
+
+    df = pd.read_parquet(PARQUET_PATH, columns=["date", "store_nbr", "family", "sales"])
+    dates_ts = pd.to_datetime(df["date"]).dt.normalize()
+
+    # In cv_season (both inner_train <= 2016-06-28 and full train <= 2016-07-30), Store 52 has 0 positive sales.
+    for cutoff_key in ("inner_train_end", "inner_val_end"):
+        cutoff = pd.Timestamp(cv_folds["cv_season"][cutoff_key])
+        train_cv = df.loc[dates_ts <= cutoff].copy()
+        s52_mask = train_cv["store_nbr"] == 52
+        assert bool(s52_mask.any())
+        assert int((train_cv.loc[s52_mask, "sales"] > 0).sum()) == 0
+
+        keep, weights = build_train_filter_and_weights(
+            train_cv, filter_pre_opening=True, use_time_decay=False
+        )
+        assert keep.index.equals(train_cv.index)
+        assert bool(keep.loc[s52_mask].all()), (
+            f"Store 52 must be 100% retained in cv_season ({cutoff_key})!"
+        )
+        assert train_cv.loc[keep, "store_nbr"].nunique() == 54
+        assert float(keep.mean()) < 1.0, "Expected pre-opening rows of later-opening stores to be filtered"
+        assert np.all(weights == 1.0)
+
+        # For every store that DOES have positive sales in Train, kept rows must be >= first_positive_sale_date.
+        tr_dates = pd.to_datetime(train_cv["date"]).dt.normalize()
+        first_pos = tr_dates.where(train_cv["sales"] > 0).groupby(train_cv["store_nbr"]).transform("min")
+        has_pos = first_pos.notna()
+        assert bool((tr_dates.loc[keep & has_pos] >= first_pos.loc[keep & has_pos]).all())
+        assert bool((tr_dates.loc[(~keep) & has_pos] < first_pos.loc[(~keep) & has_pos]).all())
+
+    # Contrast with fold_2 (<= 2017-07-14): Store 52 opened on 2017-04-20 so pre-opening zeros ARE filtered there.
+    f2_cutoff = pd.Timestamp(cv_folds["fold_2"]["inner_val_end"])
+    train_f2 = df.loc[dates_ts <= f2_cutoff].copy()
+    keep_f2, weights_f2 = build_train_filter_and_weights(
+        train_f2, filter_pre_opening=True, use_time_decay=True, early_weight=0.4
+    )
+    s52_f2 = train_f2["store_nbr"] == 52
+    assert bool((~keep_f2.loc[s52_f2]).any()), "Expected Store 52 pre-opening rows filtered in fold_2"
+    assert bool(keep_f2.loc[s52_f2].any()), "Expected Store 52 active rows retained in fold_2"
+    assert train_f2.loc[keep_f2, "store_nbr"].nunique() == 54
+
+    f2_dates = pd.to_datetime(train_f2["date"]).dt.normalize()
+    early_mask = f2_dates.between("2013-01-01", "2014-03-31").to_numpy()
+    assert np.allclose(weights_f2[early_mask], 0.4)
+    assert np.allclose(weights_f2[~early_mask], 1.0)
+
+
+def test_perturbation_base_features_v2_sales_and_causal_promo() -> None:
+    """Verify X_base_v2 is bit-identical under future sales perturbation and causal under future promo changes."""
+    cfg = load_config(CONFIG_PATH)
+    df = pd.read_parquet(PARQUET_PATH)
+    sample_stores = (1, 2, 44, 52)
+    df_sub = df.loc[df["store_nbr"].isin(sample_stores)].reset_index(drop=True)
+
+    base_v4 = build_base_features(df_sub, cfg, feature_version="v4")
+    base_v2 = build_base_features(df_sub, cfg, feature_version="v2")
+    X_v2, y_v2 = split_xy(base_v2, feature_version="v2")
+    assert list(X_v2.columns) == BASE_FEATURE_COLUMNS_V2
+    assert len(X_v2) == len(y_v2) == len(df_sub)
+    assert "promo_lead_1" not in base_v2.columns
+
+    # Verify Terremoto Manabi earthquake window (2016-04-16..2016-05-16) is cleaned in is_event_clean vs v4 is_event.
+    eq_cfg = cfg["v41"]["features_v2"]["terremoto_manabi"]
+    v4_dates = pd.to_datetime(base_v4["date"]).dt.normalize()
+    v2_dates = pd.to_datetime(base_v2["date"]).dt.normalize()
+    eq_mask_v4 = v4_dates.between(eq_cfg["start"], eq_cfg["end"])
+    eq_mask_v2 = v2_dates.between(eq_cfg["start"], eq_cfg["end"])
+    assert int(base_v4.loc[eq_mask_v4, "is_event"].sum()) > int(
+        base_v2.loc[eq_mask_v2, "is_event_clean"].sum()
+    )
+    assert int(base_v2.loc[~eq_mask_v2, "is_event_clean"].sum()) > 0, (
+        "is_event_clean must retain genuine non-earthquake events outside Terremoto Manabi"
+    )
+
+    # Verify exact causal promo lag/rolling formulas on a single store-family series.
+    s1_g1 = base_v2.loc[(base_v2["store_nbr"] == 1) & (base_v2["family"] == "GROCERY I")].reset_index(drop=True)
+    assert np.allclose(
+        s1_g1["promo_lag_1"].iloc[1:].to_numpy(),
+        s1_g1["onpromotion"].iloc[:-1].to_numpy(),
+    )
+    assert np.allclose(
+        s1_g1["promo_lag_7"].iloc[7:].to_numpy(),
+        s1_g1["onpromotion"].iloc[:-7].to_numpy(),
+    )
+    assert np.allclose(
+        s1_g1["promo_roll_mean_7"].to_numpy(),
+        s1_g1["onpromotion"].rolling(7, min_periods=1).mean().to_numpy(),
+    )
+
+    # 1. Sales perturbation across all 5 v4.1 CV outer_val blocks and local_test.
+    sub_dates = pd.to_datetime(df_sub["date"]).dt.normalize()
+    eval_windows: list[tuple[str, pd.Timestamp, pd.Timestamp, pd.Timestamp]] = [
+        (
+            f["fold_name"],
+            pd.Timestamp(f["inner_val_end"]),
+            pd.Timestamp(f["outer_val_start"]),
+            pd.Timestamp(f["outer_val_end"]),
+        )
+        for f in get_cv_folds_v41(cfg)
+    ]
+    lt = get_local_test_split(cfg)
+    eval_windows.append(
+        (
+            "local_test",
+            pd.Timestamp(lt["train_end"]),
+            pd.Timestamp(lt["test_start"]),
+            pd.Timestamp(lt["test_end"]),
+        )
+    )
+
+    for split_name, cutoff, ev_start, ev_end in eval_windows:
+        future_mask = sub_dates > cutoff
+        df_bad = df_sub.copy()
+        df_bad.loc[future_mask, "sales"] = 999999.0
+        bad_v2 = build_base_features(df_bad, cfg, feature_version="v2")
+
+        orig_ev = v2_dates.between(ev_start, ev_end)
+        bad_ev = pd.to_datetime(bad_v2["date"]).dt.normalize().between(ev_start, ev_end)
+        X1 = base_v2.loc[orig_ev, BASE_FEATURE_COLUMNS_V2].reset_index(drop=True)
+        X2 = bad_v2.loc[bad_ev, BASE_FEATURE_COLUMNS_V2].reset_index(drop=True)
+        pd.testing.assert_frame_equal(X1, X2, check_exact=True, obj=f"{split_name} X_base_v2")
+        assert int(X1.isna().sum().sum()) == 0, f"NaN detected in {split_name} X_base_v2"
+
+    # 2. Causal promo perturbation: corrupting future onpromotion must NOT change historical promo features.
+    promo_cutoff = pd.Timestamp("2017-06-28")
+    df_promo_bad = df_sub.copy()
+    df_promo_bad.loc[sub_dates > promo_cutoff, "onpromotion"] = 9999
+    bad_promo_v2 = build_base_features(df_promo_bad, cfg, feature_version="v2")
+    hist_mask_orig = v2_dates <= promo_cutoff
+    hist_mask_bad = pd.to_datetime(bad_promo_v2["date"]).dt.normalize() <= promo_cutoff
+    pd.testing.assert_frame_equal(
+        base_v2.loc[hist_mask_orig, list(V2_PROMO_COLUMNS)].reset_index(drop=True),
+        bad_promo_v2.loc[hist_mask_bad, list(V2_PROMO_COLUMNS)].reset_index(drop=True),
+        check_exact=True,
+        obj="causal onpromotion features",
+    )
+
+
+def test_perturbation_full_features_v2_no_internal_or_future_leakage() -> None:
+    """Verify X_full_v2 (42 cols) has 0 internal inner_val leakage and 0 outer_val/local_test leakage."""
+    cfg = load_config(CONFIG_PATH)
+    horizon = int(cfg["forecast"]["horizon"])
+    sample_families = ("GROCERY I", "PRODUCE", "BOOKS")
+    keys = ["store_nbr", "family", "date"]
+
+    df_sub = pd.read_parquet(
+        PARQUET_PATH, filters=[("family", "in", sample_families)]
+    ).sort_values(keys, ignore_index=True)
+    assert df_sub["store_nbr"].nunique() == 54
+    assert len(df_sub) == 54 * len(sample_families) * 1688
+    sub_dates = pd.to_datetime(df_sub["date"]).dt.normalize()
+
+    cv_by_name = {f["fold_name"]: f for f in get_cv_folds_v41(cfg)}
+
+    # Check cv_season (full v4.1 500/100 to verify Store 52 inactive cluster=0), plus fold_1 and fold_2.
+    for fname, n_if, n_km in (("cv_season", 500, 100), ("fold_1", 100, 20), ("fold_2", 100, 20)):
+        fold = cv_by_name[fname]
+        ite = pd.Timestamp(fold["inner_train_end"])
+        ivs = pd.Timestamp(fold["inner_val_start"])
+        ive = pd.Timestamp(fold["inner_val_end"])
+        ovs = pd.Timestamp(fold["outer_val_start"])
+        ove = pd.Timestamp(fold["outer_val_end"])
+
+        inner_val_mask = sub_dates.between(ivs, ive)
+        outer_val_mask = sub_dates.between(ovs, ove)
+        assert int(outer_val_mask.sum()) == horizon * 54 * len(sample_families)
+
+        # Tier 1: Internal cutoff (fit_end_date = inner_train_end, score_end_date = None).
+        # Corrupting all sales > inner_train_end:
+        #   - All 42 columns must be bit-identical on the first `horizon` (16) days of inner_val.
+        #   - Both unsupervised columns (`ml_cluster_id`, `anomaly_cnt_28d`) must be bit-identical
+        #     across ALL 32 days of inner_val AND all 16 days of outer_val (proving IF & KMeans
+        #     never fit on inner_val or outer_val).
+        inner_val_first16_mask = sub_dates.between(ivs, ivs + pd.Timedelta(days=horizon - 1))
+        df_bad_internal = df_sub.copy()
+        df_bad_internal.loc[sub_dates > ite, "sales"] = 999999.0
+
+        orig_internal = build_full_features(
+            df_sub,
+            fit_end_date=ite,
+            config=cfg,
+            feature_version="v2",
+            n_estimators_if=n_if,
+            n_init_km=n_km,
+        )
+        bad_internal = build_full_features(
+            df_bad_internal,
+            fit_end_date=ite,
+            config=cfg,
+            feature_version="v2",
+            n_estimators_if=n_if,
+            n_init_km=n_km,
+        )
+        X_orig_int, _ = split_full_xy(orig_internal, feature_version="v2")
+        assert list(X_orig_int.columns) == FULL_FEATURE_COLUMNS_V2
+        assert "promo_lead_1" not in orig_internal.columns
+
+        pd.testing.assert_frame_equal(
+            X_orig_int.loc[inner_val_first16_mask],
+            bad_internal.loc[inner_val_first16_mask, FULL_FEATURE_COLUMNS_V2],
+            check_exact=True,
+            obj=f"{fname} internal inner_val[:16d] X_full_v2",
+        )
+        for block_label, mask in (("inner_val", inner_val_mask), ("outer_val", outer_val_mask)):
+            U1 = X_orig_int.loc[mask, UNSUPERVISED_FEATURE_COLUMNS]
+            U2 = bad_internal.loc[mask, UNSUPERVISED_FEATURE_COLUMNS]
+            pd.testing.assert_frame_equal(
+                U1, U2, check_exact=True, obj=f"{fname} internal {block_label} unsupervised"
+            )
+            assert int(X_orig_int.loc[mask].isna().sum().sum()) == 0, f"NaN in {fname} {block_label}"
+
+        if fname == "cv_season":
+            s52_clusters = X_orig_int.loc[outer_val_mask & (df_sub["store_nbr"] == 52), "ml_cluster_id"]
+            assert bool((s52_clusters == 0).all()), "Inactive Store 52 in cv_season must map to cluster 0"
+
+        # Tier 2: Refit/outer_val cutoff (corrupting sales > inner_val_end).
+        df_bad_future = df_sub.copy()
+        df_bad_future.loc[sub_dates > ive, "sales"] = 999999.0
+
+        for label, fit_d, score_d in (
+            ("es_scored_outer", ite, ive),
+            ("refit_outer", ive, None),
+        ):
+            orig_out = build_full_features(
+                df_sub,
+                fit_end_date=fit_d,
+                config=cfg,
+                feature_version="v2",
+                n_estimators_if=n_if,
+                n_init_km=n_km,
+                score_end_date=score_d,
+            )
+            bad_out = build_full_features(
+                df_bad_future,
+                fit_end_date=fit_d,
+                config=cfg,
+                feature_version="v2",
+                n_estimators_if=n_if,
+                n_init_km=n_km,
+                score_end_date=score_d,
+            )
+            X1 = orig_out.loc[outer_val_mask, FULL_FEATURE_COLUMNS_V2]
+            X2 = bad_out.loc[outer_val_mask, FULL_FEATURE_COLUMNS_V2]
+            pd.testing.assert_frame_equal(
+                X1, X2, check_exact=True, obj=f"{fname} {label} X_full_v2"
+            )
+            assert int(X1.isna().sum().sum()) == 0
+            per_store = X1.groupby("store_nbr")["ml_cluster_id"].nunique()
+            assert len(per_store) == 54 and per_store.eq(1).all()
+
+    # Check local_test cutoff (fit_end_date = 2017-07-30).
+    lt = get_local_test_split(cfg)
+    lt_train_end = pd.Timestamp(lt["train_end"])
+    lt_mask = sub_dates.between(pd.Timestamp(lt["test_start"]), pd.Timestamp(lt["test_end"]))
+    assert int(lt_mask.sum()) == horizon * 54 * len(sample_families)
+
+    df_bad_lt = df_sub.copy()
+    df_bad_lt.loc[sub_dates > lt_train_end, "sales"] = 999999.0
+    orig_lt = build_full_features(
+        df_sub,
+        fit_end_date=lt_train_end,
+        config=cfg,
+        feature_version="v2",
+        n_estimators_if=100,
+        n_init_km=20,
+    )
+    bad_lt = build_full_features(
+        df_bad_lt,
+        fit_end_date=lt_train_end,
+        config=cfg,
+        feature_version="v2",
+        n_estimators_if=100,
+        n_init_km=20,
+    )
+    X1_lt = orig_lt.loc[lt_mask, FULL_FEATURE_COLUMNS_V2]
+    X2_lt = bad_lt.loc[lt_mask, FULL_FEATURE_COLUMNS_V2]
+    pd.testing.assert_frame_equal(X1_lt, X2_lt, check_exact=True, obj="local_test X_full_v2")
+    assert int(X1_lt.isna().sum().sum()) == 0
+
+
+def test_full_features_v2_score_end_date_does_not_leak_into_if_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M1/M2 path (fit_end_date=inner_train_end, score_end_date=inner_val_end) fits IF strictly <= inner_train_end."""
+    from sklearn.ensemble import IsolationForest
+
+    cfg = load_config(CONFIG_PATH)
+    horizon = int(cfg["forecast"]["horizon"])
+    fold = {f["fold_name"]: f for f in get_cv_folds_v41(cfg)}["cv_season"]
+    ite = pd.Timestamp(fold["inner_train_end"])
+    ivs = pd.Timestamp(fold["inner_val_start"])
+    ive = pd.Timestamp(fold["inner_val_end"])
+    ovs = pd.Timestamp(fold["outer_val_start"])
+    ove = pd.Timestamp(fold["outer_val_end"])
+
+    sample_families = ("GROCERY I", "PRODUCE", "BOOKS")
+    keys = ["store_nbr", "family", "date"]
+    df_sub = pd.read_parquet(
+        PARQUET_PATH, filters=[("family", "in", sample_families)]
+    ).sort_values(keys, ignore_index=True)
+    sub_dates = pd.to_datetime(df_sub["date"]).dt.normalize()
+
+    # Count genuinely observed store-days <= ite vs <= ive (excluding synthetic all-missing closure days).
+    obs_daily = df_sub.groupby(["store_nbr", "date"], as_index=False)["is_missing_day"].all()
+    obs_daily["date"] = pd.to_datetime(obs_daily["date"]).dt.normalize()
+    obs_valid = obs_daily.loc[~obs_daily["is_missing_day"].astype(bool)]
+    expected_fit_rows = int((obs_valid["date"] <= ite).sum())
+    score_rows = int((obs_valid["date"] <= ive).sum())
+    assert score_rows > expected_fit_rows
+
+    fit_row_counts: list[int] = []
+    orig_fit = IsolationForest.fit
+
+    def _spy_fit(self, X, y=None, sample_weight=None):
+        fit_row_counts.append(len(X))
+        return orig_fit(self, X, y=y, sample_weight=sample_weight)
+
+    monkeypatch.setattr(IsolationForest, "fit", _spy_fit)
+
+    df_bad = df_sub.copy()
+    df_bad.loc[sub_dates > ite, "sales"] = 999999.0
+
+    orig_out = build_full_features(
+        df_sub,
+        fit_end_date=ite,
+        config=cfg,
+        feature_version="v2",
+        score_end_date=ive,
+        n_estimators_if=20,
+        n_init_km=10,
+    )
+    bad_out = build_full_features(
+        df_bad,
+        fit_end_date=ite,
+        config=cfg,
+        feature_version="v2",
+        score_end_date=ive,
+        n_estimators_if=20,
+        n_init_km=10,
+    )
+
+    assert fit_row_counts == [expected_fit_rows, expected_fit_rows], (
+        f"IsolationForest.fit received unexpected row counts {fit_row_counts}; expected {expected_fit_rows}"
+    )
+
+    # First 16 days of inner_val must be bit-identical across all 42 columns.
+    first16_mask = sub_dates.between(ivs, ivs + pd.Timedelta(days=horizon - 1))
+    pd.testing.assert_frame_equal(
+        orig_out.loc[first16_mask, FULL_FEATURE_COLUMNS_V2],
+        bad_out.loc[first16_mask, FULL_FEATURE_COLUMNS_V2],
+        check_exact=True,
+        obj="cv_season score_end_date=ive inner_val[:16d] X_full_v2",
+    )
+
+    # ml_cluster_id must be bit-identical across all 32d inner_val and 16d outer_val.
+    inner_outer_mask = sub_dates.between(ivs, ove)
+    pd.testing.assert_series_equal(
+        orig_out.loc[inner_outer_mask, "ml_cluster_id"],
+        bad_out.loc[inner_outer_mask, "ml_cluster_id"],
+        check_exact=True,
+        obj="cv_season score_end_date=ive ml_cluster_id",
+    )
+    assert int(orig_out.loc[sub_dates.between(ovs, ove), FULL_FEATURE_COLUMNS_V2].isna().sum().sum()) == 0
+
+
+def test_tuning_utils_refit_trees_uses_configured_2017_folds() -> None:
+    """Verify local_test Refit tree count equals ceil(mean(cv_recent_2, fold_1, fold_2))."""
+    pytest.importorskip("optuna")
+    from src.models.tuning_utils import compute_local_test_refit_trees
+
+    cfg = load_config(CONFIG_PATH)
+    refit_folds = tuple(cfg["v41"]["cv"]["refit_local_test_folds"])
+    assert refit_folds == ("cv_recent_2", "fold_1", "fold_2")
+
+    best_iters = {
+        "cv_season": 9999,
+        "cv_recent_1": 1,
+        "cv_recent_2": 400,
+        "fold_1": 500,
+        "fold_2": 502,
+    }
+    # mean(400, 500, 502) = 467.333... -> ceil = 468 (unaffected by cv_season / cv_recent_1)
+    assert compute_local_test_refit_trees(best_iters, refit_folds=refit_folds) == 468
+
