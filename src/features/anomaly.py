@@ -96,6 +96,52 @@ def build_lagged_anomaly_feature(
     return df[["store_nbr", "date", "anomaly_cnt_28d"]]
 
 
+def build_anomaly_feature_for_cutoff(
+    df: pd.DataFrame,
+    fit_end_date: str | pd.Timestamp,
+    horizon: int = 16,
+    window: int = 28,
+    contamination: float = 0.01,
+    n_estimators: int = 500,
+    max_samples: int | float | str = 256,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Fit store-level IsolationForest strictly up to `fit_end_date` and return lagged counts."""
+    if horizon != 16 or window != 28:
+        raise ValueError("v4.1 requires horizon=16 and window=28")
+    keys = ["store_nbr", "date"]
+    x = df.copy(deep=False).assign(date=pd.to_datetime(df["date"]).dt.normalize())
+    end = pd.Timestamp(fit_end_date).normalize()
+    if x[keys].isna().any().any() or not x["date"].eq(end).any():
+        raise ValueError("Missing key or cutoff outside the calendar")
+    grid = x[keys].drop_duplicates().sort_values(keys)
+    gaps = grid.groupby("store_nbr")["date"].diff().dropna()
+    if not gaps.eq(pd.Timedelta(days=1)).all():
+        raise ValueError("Calendar has gaps")
+    train = x.loc[x["date"].le(end)]
+    daily = _build_store_daily_features(train)
+    valid = pd.Series(True, index=daily.index)
+    if "is_missing_day" in train:
+        missing = train.groupby(keys, as_index=False)["is_missing_day"].all()
+        daily = daily.merge(missing, on=keys, validate="one_to_one")
+        valid = ~daily["is_missing_day"].astype(bool)
+    if not valid.any():
+        raise ValueError("No observed store-days before cutoff")
+    model = IsolationForest(
+        n_estimators=n_estimators,
+        max_samples=max_samples,
+        contamination=contamination,
+        random_state=random_state,
+        n_jobs=-1,
+    )
+    flags = daily.loc[valid, keys].copy()
+    labels = model.fit_predict(daily.loc[valid, ANOMALY_FEATURES])
+    flags["is_anomaly_day"] = (labels == -1).astype("int8")
+    return build_lagged_anomaly_feature(
+        flags, grid, horizon=horizon, window=window
+    )
+
+
 def _get_fold_masks(
     dates: pd.Series, cfg: dict, split_name: str
 ) -> tuple[pd.Series, pd.Series]:
