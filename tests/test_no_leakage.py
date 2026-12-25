@@ -227,14 +227,19 @@ def test_metrics_rmsle_mae_pinball_values_and_edges() -> None:
             pinball_loss([1.0], [1.0], alpha=bad_alpha)
 
 
-# --- Part 2 (DS-05a / DS-05b): Perturbation Tests to be added by TV2/TV3 ---
+# --- Part 2 (DS-05a / DS-05b): Feature schemas and perturbation tests ---
 from src.features.features_base import (  # noqa: E402
     BASE_FEATURE_COLUMNS,
     build_base_features,
     split_xy,
 )
-
-PARQUET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parquet"
+from src.features.features_full import (  # noqa: E402
+    FORBIDDEN_COLUMNS as FULL_FORBIDDEN_COLUMNS,
+    FULL_FEATURE_COLUMNS,
+    UNSUPERVISED_FEATURE_COLUMNS,
+    build_full_features,
+    split_xy as split_full_xy,
+)
 
 
 def assert_perturbation_invariant(
@@ -312,4 +317,68 @@ def test_perturbation_no_leakage() -> None:
 
         _, eval_mask_out = get_split_masks(base_sub["date"], cfg, split_name)
         assert int(base_sub.loc[eval_mask_out, BASE_FEATURE_COLUMNS].isna().sum().sum()) == 0
+
+
+def test_full_features_schema_and_forbidden_columns() -> None:
+    """Verify the 30 ordered X_full features, exclusions and minimum lags."""
+    assert len(FULL_FEATURE_COLUMNS) == len(set(FULL_FEATURE_COLUMNS)) == 30
+    assert UNSUPERVISED_FEATURE_COLUMNS == ["ml_cluster_id", "anomaly_cnt_28d"]
+    assert FULL_FEATURE_COLUMNS == [*BASE_FEATURE_COLUMNS, *UNSUPERVISED_FEATURE_COLUMNS]
+    forbidden = FULL_FORBIDDEN_COLUMNS | {"is_missing_day", "sales", "date"}
+    assert forbidden.isdisjoint(FULL_FEATURE_COLUMNS)
+
+    horizon = int(load_config(CONFIG_PATH)["forecast"]["horizon"])
+    for col in FULL_FEATURE_COLUMNS:
+        if col.startswith("sales_lag_"):
+            assert int(col.removeprefix("sales_lag_")) >= horizon
+        elif col.startswith("oil_lag"):
+            assert int(col.removeprefix("oil_lag")) >= horizon
+
+
+def test_perturbation_full_features_no_leakage() -> None:
+    """Changing every sale after each cutoff must leave all eval features unchanged."""
+    cfg = load_config(CONFIG_PATH)
+    horizon = int(cfg["forecast"]["horizon"])
+    # Keep all stores for K-Means and match the row order used by build_base_features.
+    sample_families = ("GROCERY I", "PRODUCE", "BOOKS")
+    keys = ["store_nbr", "family", "date"]
+    df_sub = pd.read_parquet(
+        PARQUET_PATH, filters=[("family", "in", sample_families)]
+    ).sort_values(keys, ignore_index=True)
+    assert df_sub["store_nbr"].nunique() == 54
+    assert set(df_sub["family"]) == set(sample_families)
+    assert len(df_sub) == 54 * len(sample_families) * 1688
+
+    for split_name in EVAL_SPLITS:
+        # Rebuild from raw rows both times, including IsolationForest and K-Means.
+        orig_out = build_full_features(df_sub, cfg, split_name=split_name)
+        X_all, y_all = split_full_xy(orig_out)
+        assert list(X_all.columns) == FULL_FEATURE_COLUMNS
+        assert len(X_all) == len(y_all) == len(df_sub)
+        assert FULL_FORBIDDEN_COLUMNS.isdisjoint(X_all.columns)
+        pd.testing.assert_frame_equal(orig_out[keys], df_sub[keys], check_exact=True)
+
+        train_mask, eval_mask = get_split_masks(df_sub["date"], cfg, split_name)
+        train_end = pd.Timestamp(cfg["splits"][split_name]["train_end"])
+        future_mask = pd.to_datetime(df_sub["date"]) > train_end
+        assert not future_mask[train_mask].any()
+        assert future_mask[eval_mask].all()
+        assert eval_mask.sum() == horizon * 54 * len(sample_families)
+
+        df_bad = df_sub.copy()
+        df_bad.loc[future_mask, "sales"] = 999999.0
+        bad_out = build_full_features(df_bad, cfg, split_name=split_name)
+        pd.testing.assert_frame_equal(bad_out[keys], df_sub[keys], check_exact=True)
+        X1 = X_all.loc[eval_mask]
+        X2 = bad_out.loc[eval_mask, FULL_FEATURE_COLUMNS]
+        pd.testing.assert_frame_equal(X1, X2, check_exact=True, obj=f"{split_name} X_full")
+
+        assert not X1.isna().any().any(), split_name
+        counts = X1["anomaly_cnt_28d"]
+        assert np.isfinite(counts).all() and (counts >= 0).all()
+        clusters = X1["ml_cluster_id"]
+        assert np.issubdtype(clusters.dtype, np.integer)
+        assert (clusters >= 0).all() and clusters.nunique() >= 3
+        per_store = X1.groupby("store_nbr")["ml_cluster_id"].nunique()
+        assert len(per_store) == 54 and per_store.eq(1).all()
 
