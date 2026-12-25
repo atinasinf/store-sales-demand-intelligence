@@ -21,10 +21,12 @@ and Section 2.4 Dashboard Contract:
 
 from __future__ import annotations
 
+import argparse
 import inspect
 import json
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,13 +42,18 @@ if str(REPO_ROOT) not in sys.path:
 from src.features.features_base import (  # noqa: E402
     BASE_FEATURE_COLUMNS,
     build_base_features,
+    build_train_filter_and_weights,
+    get_base_columns,
 )
 from src.features.features_full import (  # noqa: E402
     FULL_FEATURE_COLUMNS,
     build_full_features,
+    get_full_columns,
 )
 from src.models.validation import (  # noqa: E402
     EVAL_SPLITS,
+    get_cv_folds_v41,
+    get_local_test_split,
     get_split_masks,
     load_config,
     mae,
@@ -58,6 +65,8 @@ DEFAULT_DATASET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parqu
 DEFAULT_PRED_PATH = REPO_ROOT / "data" / "artifacts" / "predictions" / "lightgbm.parquet"
 DEFAULT_METRICS_PATH = REPO_ROOT / "data" / "artifacts" / "metrics" / "lightgbm.json"
 DEFAULT_MODEL_PATH = REPO_ROOT / "data" / "artifacts" / "models" / "lightgbm_models.joblib"
+DEFAULT_TUNING_DIR = REPO_ROOT / "data" / "artifacts" / "tuning"
+DEFAULT_M1_PATH = DEFAULT_TUNING_DIR / "lightgbm_m1_protocol.json"
 
 BASE_CATEGORICAL_FEATURES: tuple[str, ...] = (
     "store_nbr",
@@ -456,5 +465,487 @@ def run_lgbm_ablation(
     return preds_df, metrics_payload
 
 
+# --- ML v4.1 (T020): Mốc 1 (`m1_protocol`, 5-fold Expanding CV + Refit, Feature v4) ---
+_LGBM_RESERVED_KEYS: frozenset[str] = frozenset(
+    {"n_estimators", "random_state", "n_jobs", "verbosity"}
+)
+
+
+def _default_lgbm_fit_params() -> dict[str, Any]:
+    """Return clean default LightGBM hyperparameters without reserved tree/seed keys."""
+    return {k: v for k, v in LGBM_PARAMS.items() if k not in _LGBM_RESERVED_KEYS}
+
+
+def _run_v41_fixed_params_variant(
+    df: pd.DataFrame,
+    cfg: dict[str, Any],
+    shared_base: pd.DataFrame,
+    is_missing_arr: np.ndarray,
+    *,
+    feature_version: str,
+    variant_key: str,
+    fit_params: dict[str, Any],
+    seed: int,
+    filter_pre_opening: bool = False,
+    use_time_decay: bool = False,
+    early_weight: float = 0.4,
+) -> dict[str, Any]:
+    """Run 5-fold v4.1 protocol (ES on inner_val 32d + exact per-fold Refit + local_test Refit)."""
+    from src.models.tuning_utils import (
+        compute_local_test_refit_trees,
+        fit_lgbm_no_truncation,
+        is_zero_truncation_verified,
+    )
+
+    if variant_key not in ("x_base", "x_full"):
+        raise ValueError(f"Unsupported variant_key={variant_key!r}")
+
+    cv_cfg = cfg["v41"]["cv"]
+    cv_folds = get_cv_folds_v41(cfg)
+    lt_split = get_local_test_split(cfg)
+    horizon = int(cv_cfg["horizon_days"])
+    init_trees = int(cv_cfg["init_trees"])
+    max_trees_cap = int(cv_cfg["max_trees_cap"])
+    early_stop = int(cv_cfg["early_stopping_rounds"])
+    refit_folds = tuple(str(f) for f in cv_cfg["refit_local_test_folds"])
+
+    unsup_v41 = cfg["v41"]["unsupervised_v41"]
+    n_estimators_if = int(unsup_v41["isolation_forest"]["n_estimators"])
+    n_init_km = int(unsup_v41["kmeans"]["n_init"])
+
+    if variant_key == "x_base":
+        feat_cols = get_base_columns(feature_version)
+        cat_cols = BASE_CATEGORICAL_FEATURES
+        variant_label = "X_base_v2" if feature_version == "v2" else "X_base"
+    else:
+        feat_cols = get_full_columns(feature_version)
+        cat_cols = FULL_CATEGORICAL_FEATURES
+        variant_label = "X_full_v2" if feature_version == "v2" else "X_full"
+
+    assert FORBIDDEN_FEATURES.isdisjoint(feat_cols), (
+        f"Forbidden column detected in {variant_label}: {FORBIDDEN_FEATURES & set(feat_cols)}"
+    )
+    assert "promo_lead_1" not in feat_cols, "promo_lead_1 is strictly prohibited!"
+
+    dates_arr = pd.to_datetime(shared_base["date"]).dt.normalize()
+    expected_eval_rows = horizon * 54 * 33
+
+    best_iters_by_fold: dict[str, int] = {}
+    zero_trunc_by_fold: dict[str, bool] = {}
+    per_fold_metrics: dict[str, dict[str, Any]] = {}
+    cv_rmsles: list[float] = []
+    cv_maes: list[float] = []
+    es_fit_sec_total = 0.0
+    refit_fit_sec_total = 0.0
+
+    for fold in cv_folds:
+        fname = fold["fold_name"]
+        ite = pd.Timestamp(fold["inner_train_end"])
+        ivs = pd.Timestamp(fold["inner_val_start"])
+        ive = pd.Timestamp(fold["inner_val_end"])
+        ovs = pd.Timestamp(fold["outer_val_start"])
+        ove = pd.Timestamp(fold["outer_val_end"])
+
+        # Phase 1: Fit ES model strictly on inner_train -> inner_val (32d).
+        # Unsupervised features (K-Means / IF) fit strictly on date <= inner_train_end.
+        if variant_key == "x_full":
+            es_frame = build_full_features(
+                df=df,
+                fit_end_date=ite,
+                config=cfg,
+                feature_version=feature_version,
+                base_df=shared_base,
+                score_end_date=ive,
+                n_estimators_if=n_estimators_if,
+                n_init_km=n_init_km,
+            )
+        else:
+            es_frame = shared_base
+
+        itr_mask = (dates_arr <= ite) & (~is_missing_arr)
+        iva_mask = (dates_arr >= ivs) & (dates_arr <= ive) & (~is_missing_arr)
+        itr_df = es_frame.loc[itr_mask].copy()
+        iva_df = es_frame.loc[iva_mask].copy()
+
+        sw_itr: np.ndarray | None = None
+        if filter_pre_opening or use_time_decay:
+            keep_itr, w_itr = build_train_filter_and_weights(
+                itr_df,
+                filter_pre_opening=filter_pre_opening,
+                use_time_decay=use_time_decay,
+                early_weight=early_weight,
+            )
+            itr_df = itr_df.loc[keep_itr]
+            sw_itr = w_itr[keep_itr.to_numpy(dtype=bool)] if use_time_decay else None
+
+        x_itr, (x_iva,), _ = _encode_categoricals(
+            itr_df[feat_cols], (iva_df[feat_cols],), cat_cols=cat_cols
+        )
+        y_itr_log = np.log1p(np.clip(itr_df["sales"].to_numpy(dtype=np.float64), 0.0, None))
+        y_iva_log = np.log1p(np.clip(iva_df["sales"].to_numpy(dtype=np.float64), 0.0, None))
+
+        t_es0 = time.perf_counter()
+        es_model, best_iter = fit_lgbm_no_truncation(
+            params=fit_params,
+            X_inner_tr=x_itr,
+            y_inner_tr_log=y_itr_log,
+            X_inner_va=x_iva,
+            y_inner_va_log=y_iva_log,
+            sample_weight_tr=sw_itr,
+            init_trees=init_trees,
+            max_trees_cap=max_trees_cap,
+            early_stop=early_stop,
+            random_state=seed,
+        )
+        es_sec = float(time.perf_counter() - t_es0)
+        es_fit_sec_total += es_sec
+        zero_trunc_ok = is_zero_truncation_verified(es_model, best_iter, early_stop=early_stop)
+        tree_budget = int(es_model.n_estimators)
+
+        best_iters_by_fold[fname] = int(best_iter)
+        zero_trunc_by_fold[fname] = bool(zero_trunc_ok)
+
+        # Phase 2: Refit 100% Train (<= inner_val_end) with THIS fold's own best_iter -> score outer_val.
+        if variant_key == "x_full":
+            rf_frame = build_full_features(
+                df=df,
+                fit_end_date=ive,
+                config=cfg,
+                feature_version=feature_version,
+                base_df=shared_base,
+                n_estimators_if=n_estimators_if,
+                n_init_km=n_init_km,
+            )
+        else:
+            rf_frame = shared_base
+
+        tr_mask = (dates_arr <= ive) & (~is_missing_arr)
+        ov_mask = (dates_arr >= ovs) & (dates_arr <= ove)
+        tr_df = rf_frame.loc[tr_mask].copy()
+        ov_df = rf_frame.loc[ov_mask].copy()
+        assert len(ov_df) == expected_eval_rows, (
+            f"Expected {expected_eval_rows} outer_val rows in '{fname}', got {len(ov_df)}"
+        )
+        assert int(ov_df[feat_cols].isna().sum().sum()) == 0, (
+            f"NaN values detected in outer_val features for '{fname}' ({variant_label})!"
+        )
+
+        sw_tr: np.ndarray | None = None
+        if filter_pre_opening or use_time_decay:
+            keep_tr, w_tr = build_train_filter_and_weights(
+                tr_df,
+                filter_pre_opening=filter_pre_opening,
+                use_time_decay=use_time_decay,
+                early_weight=early_weight,
+            )
+            tr_df = tr_df.loc[keep_tr]
+            sw_tr = w_tr[keep_tr.to_numpy(dtype=bool)] if use_time_decay else None
+
+        x_tr, (x_ov,), _ = _encode_categoricals(
+            tr_df[feat_cols], (ov_df[feat_cols],), cat_cols=cat_cols
+        )
+        y_tr_log = np.log1p(np.clip(tr_df["sales"].to_numpy(dtype=np.float64), 0.0, None))
+        y_ov_true = np.clip(ov_df["sales"].to_numpy(dtype=np.float64), 0.0, None)
+
+        t_rf0 = time.perf_counter()
+        rf_model = lgb.LGBMRegressor(
+            **fit_params,
+            n_estimators=int(best_iter),
+            random_state=int(seed),
+            n_jobs=-1,
+            verbosity=-1,
+        )
+        if sw_tr is not None:
+            rf_model.fit(x_tr, y_tr_log, sample_weight=sw_tr)
+        else:
+            rf_model.fit(x_tr, y_tr_log)
+        z_ov = np.asarray(rf_model.predict(x_ov), dtype=np.float64)
+        rf_sec = float(time.perf_counter() - t_rf0)
+        refit_fit_sec_total += rf_sec
+
+        y_ov_pred = np.clip(np.expm1(z_ov), 0.0, None)
+        assert np.all(np.isfinite(y_ov_pred)) and bool((y_ov_pred >= 0.0).all())
+        fold_rmsle = rmsle(y_ov_true, y_ov_pred)
+        fold_mae = mae(y_ov_true, y_ov_pred)
+
+        cv_rmsles.append(fold_rmsle)
+        cv_maes.append(fold_mae)
+        per_fold_metrics[fname] = {
+            "rmsle": round(fold_rmsle, 6),
+            "mae": round(fold_mae, 4),
+            "best_iteration": int(best_iter),
+            "tree_budget": tree_budget,
+            "zero_truncation_verified": bool(zero_trunc_ok),
+            "es_fit_seconds": round(es_sec, 2),
+            "refit_fit_seconds": round(rf_sec, 2),
+            "n_inner_train_rows": int(len(itr_df)),
+            "n_refit_train_rows": int(len(tr_df)),
+            "n_outer_val_rows": int(len(ov_df)),
+        }
+        print(
+            f"  [m1_protocol | {variant_label} | {fname}] "
+            f"RMSLE={fold_rmsle:.4f} | MAE={fold_mae:.2f} | "
+            f"best_iter={best_iter}/{tree_budget} (zero_trunc={zero_trunc_ok}) | "
+            f"es={es_sec:.1f}s | refit={rf_sec:.1f}s",
+            flush=True,
+        )
+
+    # Phase 3: Local test Refit using strict ceil(mean(cv_recent_2, fold_1, fold_2)).
+    lt_refit_trees = compute_local_test_refit_trees(best_iters_by_fold, refit_folds=refit_folds)
+    lt_train_end = pd.Timestamp(lt_split["train_end"])
+    lt_start = pd.Timestamp(lt_split["test_start"])
+    lt_end = pd.Timestamp(lt_split["test_end"])
+
+    if variant_key == "x_full":
+        lt_frame = build_full_features(
+            df=df,
+            fit_end_date=lt_train_end,
+            config=cfg,
+            feature_version=feature_version,
+            base_df=shared_base,
+            n_estimators_if=n_estimators_if,
+            n_init_km=n_init_km,
+        )
+    else:
+        lt_frame = shared_base
+
+    lt_tr_mask = (dates_arr <= lt_train_end) & (~is_missing_arr)
+    lt_ev_mask = (dates_arr >= lt_start) & (dates_arr <= lt_end)
+    lt_tr_df = lt_frame.loc[lt_tr_mask].copy()
+    lt_ev_df = lt_frame.loc[lt_ev_mask].copy()
+    assert len(lt_ev_df) == expected_eval_rows, (
+        f"Expected {expected_eval_rows} local_test rows, got {len(lt_ev_df)}"
+    )
+    assert int(lt_ev_df[feat_cols].isna().sum().sum()) == 0, (
+        f"NaN values detected in local_test features ({variant_label})!"
+    )
+
+    sw_lt: np.ndarray | None = None
+    if filter_pre_opening or use_time_decay:
+        keep_lt, w_lt = build_train_filter_and_weights(
+            lt_tr_df,
+            filter_pre_opening=filter_pre_opening,
+            use_time_decay=use_time_decay,
+            early_weight=early_weight,
+        )
+        lt_tr_df = lt_tr_df.loc[keep_lt]
+        sw_lt = w_lt[keep_lt.to_numpy(dtype=bool)] if use_time_decay else None
+
+    x_lt_tr, (x_lt_ev,), _ = _encode_categoricals(
+        lt_tr_df[feat_cols], (lt_ev_df[feat_cols],), cat_cols=cat_cols
+    )
+    y_lt_tr_log = np.log1p(np.clip(lt_tr_df["sales"].to_numpy(dtype=np.float64), 0.0, None))
+    y_lt_true = np.clip(lt_ev_df["sales"].to_numpy(dtype=np.float64), 0.0, None)
+
+    t_lt0 = time.perf_counter()
+    lt_model = lgb.LGBMRegressor(
+        **fit_params,
+        n_estimators=int(lt_refit_trees),
+        random_state=int(seed),
+        n_jobs=-1,
+        verbosity=-1,
+    )
+    if sw_lt is not None:
+        lt_model.fit(x_lt_tr, y_lt_tr_log, sample_weight=sw_lt)
+    else:
+        lt_model.fit(x_lt_tr, y_lt_tr_log)
+    z_lt = np.asarray(lt_model.predict(x_lt_ev), dtype=np.float64)
+    lt_sec = float(time.perf_counter() - t_lt0)
+    refit_fit_sec_total += lt_sec
+
+    y_lt_pred = np.clip(np.expm1(z_lt), 0.0, None)
+    assert np.all(np.isfinite(y_lt_pred)) and bool((y_lt_pred >= 0.0).all())
+    lt_rmsle = rmsle(y_lt_true, y_lt_pred)
+    lt_mae = mae(y_lt_true, y_lt_pred)
+
+    cv_mean_rmsle, cv_std_rmsle = _mean_std(cv_rmsles)
+    cv_mean_mae, cv_std_mae = _mean_std(cv_maes)
+    val_2fold_mean_rmsle = (
+        float(per_fold_metrics["fold_1"]["rmsle"]) + float(per_fold_metrics["fold_2"]["rmsle"])
+    ) / 2.0
+    all_zero_trunc = bool(all(zero_trunc_by_fold.values()))
+
+    print(
+        f"  [m1_protocol | {variant_label} | local_test] "
+        f"RMSLE={lt_rmsle:.4f} | MAE={lt_mae:.2f} | "
+        f"refit_trees={lt_refit_trees} (from {list(refit_folds)}) | fit={lt_sec:.1f}s",
+        flush=True,
+    )
+    print(
+        f"  --> {variant_label} Summary: CV5={cv_mean_rmsle:.6f} ± {cv_std_rmsle:.6f} | "
+        f"Val(f1,f2)={val_2fold_mean_rmsle:.6f} | Test={lt_rmsle:.6f} (MAE={lt_mae:.2f}) | "
+        f"zero_trunc={all_zero_trunc}",
+        flush=True,
+    )
+
+    return {
+        "feature_set_name": variant_label,
+        "feature_version": feature_version,
+        "n_features": len(feat_cols),
+        "best_iterations_per_fold": best_iters_by_fold,
+        "refit_n_estimators": int(lt_refit_trees),
+        "refit_local_test_folds": list(refit_folds),
+        "cv_mean_rmsle": round(cv_mean_rmsle, 6),
+        "cv_std_rmsle": round(cv_std_rmsle, 6),
+        "cv_mean_mae": round(cv_mean_mae, 4),
+        "cv_std_mae": round(cv_std_mae, 4),
+        "val_2fold_mean_rmsle": round(val_2fold_mean_rmsle, 6),
+        "local_test_rmsle": round(lt_rmsle, 6),
+        "local_test_mae": round(lt_mae, 4),
+        "local_test_fit_seconds": round(lt_sec, 2),
+        "local_test_train_rows": int(len(lt_tr_df)),
+        "zero_truncation_verified": all_zero_trunc,
+        "zero_truncation_per_fold": zero_trunc_by_fold,
+        "per_fold_metrics": per_fold_metrics,
+        "es_fit_seconds_total": round(es_fit_sec_total, 2),
+        "refit_fit_seconds_total": round(refit_fit_sec_total, 2),
+    }
+
+
+def run_lgbm_m1_protocol(
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    dataset_path: str | Path = DEFAULT_DATASET_PATH,
+    output_path: str | Path = DEFAULT_M1_PATH,
+    variants: Sequence[str] = ("x_base", "x_full"),
+) -> dict[str, Any]:
+    """Run T020 Mốc 1 (`m1_protocol`, Feature v4) and save TuningStudyArtifact JSON.
+
+    Never overwrites Mốc 0 artifacts in `data/artifacts/{predictions,metrics,models}/`.
+    """
+    t0 = time.perf_counter()
+    cfg = load_config(config_path)
+    cv_cfg = cfg["v41"]["cv"]
+    seed = int(cfg["v41"]["tuning"]["seed"])
+    fit_params = _default_lgbm_fit_params()
+
+    df = pd.read_parquet(dataset_path)
+    shared_base = build_base_features(df, cfg, feature_version="v4")
+    df_sorted = df.sort_values(["store_nbr", "family", "date"]).reset_index(drop=True)
+    assert (df_sorted["store_nbr"].to_numpy() == shared_base["store_nbr"].to_numpy()).all()
+    assert (df_sorted["family"].to_numpy() == shared_base["family"].to_numpy()).all()
+    assert (
+        pd.to_datetime(df_sorted["date"]).to_numpy()
+        == pd.to_datetime(shared_base["date"]).to_numpy()
+    ).all()
+    is_missing_arr = df_sorted["is_missing_day"].fillna(False).to_numpy(dtype=bool)
+
+    variant_list = tuple(dict.fromkeys(variants))
+    if not variant_list:
+        raise ValueError("variants must contain at least one of 'x_base', 'x_full'")
+
+    print(
+        f"T020 LightGBM Mốc 1 (`m1_protocol`) | feature_version=v4 | seed={seed} | "
+        f"variants={list(variant_list)} | init_trees={cv_cfg['init_trees']} | "
+        f"cap={cv_cfg['max_trees_cap']} | ES={cv_cfg['early_stopping_rounds']} | "
+        f"inner_val={cv_cfg['inner_val_days']}d",
+        flush=True,
+    )
+
+    variant_results: dict[str, dict[str, Any]] = {}
+    for v_key in variant_list:
+        res = _run_v41_fixed_params_variant(
+            df=df,
+            cfg=cfg,
+            shared_base=shared_base,
+            is_missing_arr=is_missing_arr,
+            feature_version="v4",
+            variant_key=v_key,
+            fit_params=fit_params,
+            seed=seed,
+            filter_pre_opening=False,
+            use_time_decay=False,
+        )
+        variant_results[res["feature_set_name"]] = res
+
+    # Select top-level representative objectively by lowest CV5 Mean RMSLE (Occam's Razor: X_base wins ties).
+    if "X_base" in variant_results and "X_full" in variant_results:
+        base_r = variant_results["X_base"]
+        full_r = variant_results["X_full"]
+        winner = full_r if full_r["cv_mean_rmsle"] < base_r["cv_mean_rmsle"] else base_r
+    else:
+        winner = next(iter(variant_results.values()))
+
+    total_wall = round(time.perf_counter() - t0, 2)
+    payload: dict[str, Any] = {
+        "model_name": "lightgbm",
+        "milestone": "m1_protocol",
+        "feature_version": "v4",
+        "selected_feature_set": winner["feature_set_name"],
+        "seed": seed,
+        "best_params": fit_params,
+        "best_iterations_per_fold": winner["best_iterations_per_fold"],
+        "refit_n_estimators": winner["refit_n_estimators"],
+        "refit_local_test_folds": winner["refit_local_test_folds"],
+        "cv_mean_rmsle": winner["cv_mean_rmsle"],
+        "cv_std_rmsle": winner["cv_std_rmsle"],
+        "cv_mean_mae": winner["cv_mean_mae"],
+        "val_2fold_mean_rmsle": winner["val_2fold_mean_rmsle"],
+        "local_test_rmsle": winner["local_test_rmsle"],
+        "local_test_mae": winner["local_test_mae"],
+        "param_importances": {},
+        "zero_truncation_verified": bool(
+            all(r["zero_truncation_verified"] for r in variant_results.values())
+        ),
+        "per_fold_metrics": winner["per_fold_metrics"],
+        "variant_comparison": variant_results,
+        "protocol": {
+            "inner_val_days": int(cv_cfg["inner_val_days"]),
+            "horizon_days": int(cv_cfg["horizon_days"]),
+            "early_stopping_rounds": int(cv_cfg["early_stopping_rounds"]),
+            "init_trees": int(cv_cfg["init_trees"]),
+            "max_trees_cap": int(cv_cfg["max_trees_cap"]),
+            "n_estimators_if": int(cfg["v41"]["unsupervised_v41"]["isolation_forest"]["n_estimators"]),
+            "n_init_km": int(cfg["v41"]["unsupervised_v41"]["kmeans"]["n_init"]),
+            "filter_pre_opening": False,
+            "use_time_decay": False,
+        },
+        "total_wall_seconds": total_wall,
+    }
+
+    if not payload["zero_truncation_verified"]:
+        raise RuntimeError(
+            "Refusing to write official Mốc 1 artifact: zero_truncation_verified is False "
+            "(at least one fold reached max_trees_cap without early stopping)."
+        )
+
+    from src.models.tuning_utils import save_tuning_artifact
+
+    save_tuning_artifact(output_path, payload)
+    print(
+        f"\n[T020 Summary | m1_protocol] selected={payload['selected_feature_set']} | "
+        f"CV5={payload['cv_mean_rmsle']:.6f} ± {payload['cv_std_rmsle']:.6f} | "
+        f"Val(f1,f2)={payload['val_2fold_mean_rmsle']:.6f} | "
+        f"Test={payload['local_test_rmsle']:.6f} (MAE={payload['local_test_mae']:.2f}) | "
+        f"refit_trees={payload['refit_n_estimators']} | "
+        f"zero_trunc={payload['zero_truncation_verified']} | wall={total_wall:.1f}s"
+    )
+    print(f"Saved Mốc 1 artifact: {output_path}")
+    return payload
+
+
 if __name__ == "__main__":
-    run_lgbm_ablation()
+    parser = argparse.ArgumentParser(description="DS-07 LightGBM Forecast (v4 M0 / v4.1 M1)")
+    parser.add_argument(
+        "--mode",
+        choices=("v4", "m1_protocol"),
+        default="v4",
+        help="Run legacy v4 Mốc 0 ablation ('v4') or T020 Mốc 1 5-fold protocol ('m1_protocol').",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_M1_PATH,
+        help="Output JSON path for --mode m1_protocol.",
+    )
+    parser.add_argument(
+        "--variants",
+        nargs="+",
+        choices=("x_base", "x_full"),
+        default=["x_base", "x_full"],
+        help="Feature variants to run in --mode m1_protocol.",
+    )
+    args = parser.parse_args()
+    if args.mode == "v4":
+        run_lgbm_ablation()
+    else:
+        run_lgbm_m1_protocol(output_path=args.output, variants=args.variants)
