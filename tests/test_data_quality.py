@@ -90,6 +90,72 @@ def test_oil_clean_no_nulls(db_con: duckdb.DuckDBPyConnection) -> None:
     assert gold_nulls == 0, f"Found {gold_nulls} NULL dcoilwtico_ffill in gold.dim_oil_daily"
 
 
+def test_oil_uses_latest_observation(db_con: duckdb.DuckDBPyConnection) -> None:
+    """Preserve the locked first-day fallback and use only past observations thereafter."""
+    mismatches = db_con.execute(
+        """
+        WITH observations AS (
+            SELECT CAST(date AS DATE) AS date, CAST(dcoilwtico AS DOUBLE) AS price
+            FROM bronze.oil
+            WHERE dcoilwtico IS NOT NULL
+        )
+        SELECT s.date, s.dcoilwtico_ffill, COALESCE(o.price, 93.14) AS expected
+        FROM silver.oil_clean s
+        ASOF LEFT JOIN observations o ON s.date >= o.date
+        WHERE s.dcoilwtico_ffill IS DISTINCT FROM COALESCE(o.price, 93.14)
+           OR (o.date IS NULL AND s.date <> DATE '2013-01-01')
+        LIMIT 5
+        """
+    ).fetchall()
+    assert not mismatches, f"Oil price differs from the last available observation: {mismatches}"
+
+
+def test_payday_cycle_matches_calendar(db_con: duckdb.DuckDBPyConnection) -> None:
+    """Payday flags are set on the 15th and the last day of each month."""
+    mismatches = db_con.execute(
+        """
+        SELECT date_key, is_payday_cycle
+        FROM gold.dim_date
+        WHERE is_payday_cycle IS DISTINCT FROM
+            CAST(DAY(date_key) = 15 OR date_key = LAST_DAY(date_key) AS INTEGER)
+        LIMIT 5
+        """
+    ).fetchall()
+    assert not mismatches, f"Incorrect payday flags: {mismatches}"
+
+
+def test_silver_holiday_flags_match_active_events(db_con: duckdb.DuckDBPyConnection) -> None:
+    """Check transferred-event exclusion and each flag against Bronze at store-day grain."""
+    mismatches = db_con.execute(
+        """
+        WITH expected AS (
+            SELECT CAST(h.date AS DATE) AS date, s.store_nbr,
+                   CAST(BOOL_OR(TRIM(h.type) IN ('Holiday', 'Transfer', 'Bridge', 'Additional'))
+                        AS INTEGER) AS is_holiday_off,
+                   CAST(BOOL_OR(TRIM(h.type) = 'Work Day') AS INTEGER) AS is_work_day,
+                   CAST(BOOL_OR(TRIM(h.type) = 'Event') AS INTEGER) AS is_event,
+                   COUNT(*) AS holiday_event_count
+            FROM bronze.holidays_events h
+            CROSS JOIN bronze.stores s
+            WHERE CAST(h.transferred AS BOOLEAN) IS NOT TRUE
+              AND (TRIM(h.locale) = 'National'
+                   OR (TRIM(h.locale) = 'Regional' AND TRIM(h.locale_name) = TRIM(s.state))
+                   OR (TRIM(h.locale) = 'Local' AND TRIM(h.locale_name) = TRIM(s.city)))
+            GROUP BY 1, 2
+        )
+        SELECT date, store_nbr
+        FROM expected e
+        FULL OUTER JOIN silver.holidays_store_daily a USING (date, store_nbr)
+        WHERE e.holiday_event_count IS DISTINCT FROM a.holiday_event_count
+           OR e.is_holiday_off IS DISTINCT FROM a.is_holiday_off
+           OR e.is_work_day IS DISTINCT FROM a.is_work_day
+           OR e.is_event IS DISTINCT FROM a.is_event
+        LIMIT 5
+        """
+    ).fetchall()
+    assert not mismatches, f"Silver holidays differ from active Bronze events: {mismatches}"
+
+
 def test_no_fanout_on_holiday_join(db_con: duckdb.DuckDBPyConnection) -> None:
     """(5) Holiday dim must be unique at (date_key, store_nbr) and cause 0 fan-out on join."""
     holiday_dups = db_con.execute(

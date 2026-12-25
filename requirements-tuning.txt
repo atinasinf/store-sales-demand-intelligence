@@ -1,0 +1,6 @@
+# Python 3.11 — Stage 1 ML v4.1 Hyperparameter Tuning Dependencies
+# Install after requirements.txt:
+#   pip install -r requirements-tuning.txt
+#   (or with uv: uv pip install -r requirements-tuning.txt)
+
+optuna==5.1.0
