@@ -96,6 +96,17 @@ def build_lagged_anomaly_feature(
     return df[["store_nbr", "date", "anomaly_cnt_28d"]]
 
 
+def _observed_store_daily(frame: pd.DataFrame) -> pd.DataFrame:
+    """Build store-day anomaly features keeping only genuinely observed days."""
+    keys = ["store_nbr", "date"]
+    daily = _build_store_daily_features(frame)
+    if "is_missing_day" not in frame:
+        return daily
+    missing = frame.groupby(keys, as_index=False)["is_missing_day"].all()
+    daily = daily.merge(missing, on=keys, validate="one_to_one")
+    return daily.loc[~daily["is_missing_day"].astype(bool)].reset_index(drop=True)
+
+
 def build_anomaly_feature_for_cutoff(
     df: pd.DataFrame,
     fit_end_date: str | pd.Timestamp,
@@ -105,38 +116,47 @@ def build_anomaly_feature_for_cutoff(
     n_estimators: int = 500,
     max_samples: int | float | str = 256,
     random_state: int = 42,
+    score_end_date: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Fit store-level IsolationForest strictly up to `fit_end_date` and return lagged counts."""
+    """Fit IsolationForest up to `fit_end_date` and score up to `score_end_date` (default: `fit_end_date`)."""
     if horizon != 16 or window != 28:
         raise ValueError("v4.1 requires horizon=16 and window=28")
     keys = ["store_nbr", "date"]
     x = df.copy(deep=False).assign(date=pd.to_datetime(df["date"]).dt.normalize())
-    end = pd.Timestamp(fit_end_date).normalize()
-    if x[keys].isna().any().any() or not x["date"].eq(end).any():
+    fit_end = pd.Timestamp(fit_end_date).normalize()
+    score_end = fit_end if score_end_date is None else pd.Timestamp(score_end_date).normalize()
+    if score_end < fit_end:
+        raise ValueError("score_end_date cannot precede fit_end_date")
+    if (
+        x[keys].isna().any().any()
+        or not x["date"].eq(fit_end).any()
+        or not x["date"].eq(score_end).any()
+    ):
         raise ValueError("Missing key or cutoff outside the calendar")
     grid = x[keys].drop_duplicates().sort_values(keys)
     gaps = grid.groupby("store_nbr")["date"].diff().dropna()
     if not gaps.eq(pd.Timedelta(days=1)).all():
         raise ValueError("Calendar has gaps")
-    train = x.loc[x["date"].le(end)]
-    daily = _build_store_daily_features(train)
-    valid = pd.Series(True, index=daily.index)
-    if "is_missing_day" in train:
-        missing = train.groupby(keys, as_index=False)["is_missing_day"].all()
-        daily = daily.merge(missing, on=keys, validate="one_to_one")
-        valid = ~daily["is_missing_day"].astype(bool)
-    if not valid.any():
-        raise ValueError("No observed store-days before cutoff")
+
+    obs_fit = _observed_store_daily(x.loc[x["date"].le(fit_end)])
+    if obs_fit.empty:
+        raise ValueError("No observed store-days before fit_end_date")
+
     model = IsolationForest(
         n_estimators=n_estimators,
         max_samples=max_samples,
         contamination=contamination,
         random_state=random_state,
         n_jobs=-1,
+    ).fit(obs_fit[ANOMALY_FEATURES])
+
+    obs_score = (
+        obs_fit
+        if score_end == fit_end
+        else _observed_store_daily(x.loc[x["date"].le(score_end)])
     )
-    flags = daily.loc[valid, keys].copy()
-    labels = model.fit_predict(daily.loc[valid, ANOMALY_FEATURES])
-    flags["is_anomaly_day"] = (labels == -1).astype("int8")
+    flags = obs_score[keys].copy()
+    flags["is_anomaly_day"] = (model.predict(obs_score[ANOMALY_FEATURES]) == -1).astype("int8")
     return build_lagged_anomaly_feature(
         flags, grid, horizon=horizon, window=window
     )
