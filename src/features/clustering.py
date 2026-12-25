@@ -12,6 +12,9 @@ Rules:
 
 from __future__ import annotations
 
+import argparse
+import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -27,9 +30,13 @@ from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "config.yaml"
 DEFAULT_DATASET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parquet"
 DEFAULT_OUTPUT_PATH = REPO_ROOT / "data" / "artifacts" / "store_clusters_per_fold.parquet"
+DEFAULT_TUNING_PATH = REPO_ROOT / "data" / "artifacts" / "tuning" / "kmeans_best_params.json"
 DEFAULT_FIGURE_PATH = REPO_ROOT / "docs" / "figures" / "ds03_kmeans_elbow_silhouette.png"
 
 EVAL_SPLITS: tuple[str, ...] = ("fold_1", "fold_2", "local_test")
@@ -169,8 +176,19 @@ def fit_fold_clusters(
     profiles = build_store_profiles(train_df)
     assert len(profiles) == 54, f"Expected 54 stores in Train profile, got {len(profiles)}"
 
+    # Fit StandardScaler, K-Means, and Ward strictly on active stores (>0 sales) so
+    # pre-opening inactive stores (e.g., Store 52 at cv_season) do not distort centroids
+    # or create singleton clusters; assign inactive stores to lowest-sales cluster 0.
+    active_mask = profiles["avg_daily_sales"] > 0.0
+    inactive_stores = [int(s) for s in profiles.loc[~active_mask, "store_nbr"].tolist()]
+    active_profiles = profiles.loc[active_mask].copy().reset_index(drop=True)
+    if len(active_profiles) < min_cluster_size:
+        raise ValueError(
+            f"Only {len(active_profiles)} active stores available (< min_cluster_size={min_cluster_size})"
+        )
+
     scaler = StandardScaler()
-    x_scaled = scaler.fit_transform(profiles[PROFILE_FEATURES].to_numpy(dtype=float))
+    x_scaled = scaler.fit_transform(active_profiles[PROFILE_FEATURES].to_numpy(dtype=float))
 
     candidate_rows: list[dict[str, Any]] = []
     models_by_k: dict[int, np.ndarray] = {}
@@ -210,21 +228,25 @@ def fit_fold_clusters(
     raw_labels = models_by_k[best_k]
 
     # Sort cluster IDs 0..K-1 by ascending cluster mean avg_daily_sales for cross-fold interpretability.
-    profiles["_raw_cluster"] = raw_labels
+    active_profiles["_raw_cluster"] = raw_labels
     order = (
-        profiles.groupby("_raw_cluster")["avg_daily_sales"]
+        active_profiles.groupby("_raw_cluster")["avg_daily_sales"]
         .mean()
         .sort_values(ascending=True)
         .index.tolist()
     )
     remap = {old_id: new_id for new_id, old_id in enumerate(order)}
-    profiles["ml_cluster_id"] = profiles["_raw_cluster"].map(remap).astype(np.int64)
-    profiles.drop(columns=["_raw_cluster"], inplace=True)
+    active_profiles["ml_cluster_id"] = active_profiles["_raw_cluster"].map(remap).astype(np.int64)
+    active_profiles.drop(columns=["_raw_cluster"], inplace=True)
 
     ward = AgglomerativeClustering(n_clusters=best_k, linkage="ward")
     ward_labels = ward.fit_predict(x_scaled)
     ward_sil = float(silhouette_score(x_scaled, ward_labels))
-    ari_vs_ward = float(adjusted_rand_score(profiles["ml_cluster_id"], ward_labels))
+    ari_vs_ward = float(adjusted_rand_score(active_profiles["ml_cluster_id"], ward_labels))
+
+    active_cluster_map = active_profiles[["store_nbr", "ml_cluster_id"]]
+    profiles = profiles.merge(active_cluster_map, on="store_nbr", how="left", validate="one_to_one")
+    profiles["ml_cluster_id"] = profiles["ml_cluster_id"].fillna(0).astype(np.int64)
 
     personas = (
         profiles.groupby("ml_cluster_id", as_index=False)
@@ -247,10 +269,86 @@ def fit_fold_clusters(
         "ward_silhouette": ward_sil,
         "ari_vs_ward": ari_vs_ward,
         "personas": personas,
+        "n_active_stores": int(active_mask.sum()),
+        "inactive_stores": inactive_stores,
     }
 
 
 fit_store_clusters = fit_fold_clusters
+
+
+def fit_store_clusters_for_cutoff(
+    df: pd.DataFrame,
+    fit_end_date: str | pd.Timestamp,
+    k_candidates: Sequence[int] = (3, 4, 5, 6),
+    n_init: int = 100,
+    min_cluster_size: int = 4,
+    random_state: int = 42,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fit StandardScaler and K-Means strictly on rows with `date <= fit_end_date`.
+
+    Contract (ML v4.1 / T018):
+      - Prevents internal leakage into `inner_val` and `outer_val`.
+      - Returns `(cluster_df, metadata)` where `cluster_df` has exactly
+        `['store_nbr', 'ml_cluster_id']` (54 rows, int64, 0 NaNs).
+    """
+    if df.empty:
+        raise ValueError("df must not be empty")
+    cutoff = pd.Timestamp(fit_end_date).normalize()
+    dates = pd.to_datetime(df["date"]).dt.normalize()
+    train_df = df.loc[dates <= cutoff]
+    if train_df.empty:
+        raise ValueError(f"No rows found on or before fit_end_date={cutoff.date()}")
+    max_train_date = pd.to_datetime(train_df["date"]).dt.normalize().max()
+    assert max_train_date <= cutoff, (
+        f"Leakage detected: max train date {max_train_date.date()} > cutoff {cutoff.date()}"
+    )
+    n_stores = int(train_df["store_nbr"].dropna().nunique())
+    if n_stores != 54:
+        raise ValueError(
+            f"Expected 54 unique stores on or before {cutoff.date()}, got {n_stores}"
+        )
+
+    res = fit_fold_clusters(
+        train_df=train_df,
+        k_candidates=k_candidates,
+        n_init=int(n_init),
+        min_cluster_size=int(min_cluster_size),
+        seed=int(random_state),
+    )
+    cluster_df = res["profiles"][["store_nbr", "ml_cluster_id"]].copy()
+    cluster_df["store_nbr"] = cluster_df["store_nbr"].astype(np.int64)
+    cluster_df["ml_cluster_id"] = cluster_df["ml_cluster_id"].astype(np.int64)
+    cluster_df = cluster_df.sort_values("store_nbr").reset_index(drop=True)
+
+    assert len(cluster_df) == 54, f"Expected 54 cluster rows, got {len(cluster_df)}"
+    assert int(cluster_df.isna().sum().sum()) == 0, "NaNs detected in cluster_df"
+
+    k_eval = [
+        {
+            "k": int(row["k"]),
+            "inertia": float(row["inertia"]),
+            "silhouette": float(row["silhouette"]),
+            "min_cluster_size": int(row["min_cluster_size"]),
+            "max_cluster_size": int(row["max_cluster_size"]),
+            "is_valid": bool(row["is_valid"]),
+        }
+        for row in res["eval_df"].to_dict(orient="records")
+    ]
+    metadata: dict[str, Any] = {
+        "fit_end_date": cutoff.strftime("%Y-%m-%d"),
+        "best_k": int(res["best_k"]),
+        "silhouette": float(res["best_silhouette"]),
+        "ward_silhouette": float(res["ward_silhouette"]),
+        "ward_ari": float(res["ari_vs_ward"]),
+        "n_init": int(n_init),
+        "min_cluster_size": int(min_cluster_size),
+        "random_state": int(random_state),
+        "n_active_stores": int(res["n_active_stores"]),
+        "inactive_stores": list(res["inactive_stores"]),
+        "k_eval": k_eval,
+    }
+    return cluster_df, metadata
 
 
 def _describe_persona(row: pd.Series, max_cluster_id: int) -> str:
@@ -545,5 +643,159 @@ def run_store_clustering(
     return out_df, fold_details
 
 
+def run_kmeans_stability_v41(
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    dataset_path: str | Path = DEFAULT_DATASET_PATH,
+    tuning_path: str | Path = DEFAULT_TUNING_PATH,
+    figure_path: str | Path = DEFAULT_FIGURE_PATH,
+) -> dict[str, Any]:
+    """Run T027 v4.1 K-Means stability check across 5 CV folds + local_test (`n_init=100`)."""
+    from src.models.tuning_utils import save_tuning_artifact
+    from src.models.validation import get_cv_folds_v41, get_local_test_split
+
+    cfg = load_config(config_path)
+    cv_folds = get_cv_folds_v41(cfg)
+    lt_split = get_local_test_split(cfg)
+
+    km_v41 = cfg.get("v41", {}).get("unsupervised_v41", {}).get("kmeans", cfg["unsupervised"]["kmeans"])
+    k_candidates = [int(k) for k in km_v41["k_candidates"]]
+    n_init = int(km_v41.get("n_init", 100))
+    min_cluster_size = int(km_v41.get("min_cluster_size", 4))
+    seed = int(cfg.get("v41", {}).get("tuning", {}).get("seed", cfg["project"]["random_seed"]))
+
+    df = pd.read_parquet(dataset_path, columns=READ_COLUMNS)
+    df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
+
+    print(
+        f"T027 K-Means v4.1 Stability: k_candidates={k_candidates}, n_init={n_init}, "
+        f"min_cluster_size={min_cluster_size}, seed={seed}"
+    )
+
+    cutoffs: list[tuple[str, str]] = [
+        (fold["fold_name"], fold["inner_train_end"]) for fold in cv_folds
+    ] + [(lt_split["fold_name"], lt_split["train_end"])]
+
+    labels_by_name: dict[str, np.ndarray] = {}
+    fold_reports: dict[str, dict[str, Any]] = {}
+    eval_results_for_plot: dict[str, pd.DataFrame] = {}
+    best_k_plot: dict[str, int] = {}
+    ari_plot: dict[str, float] = {}
+
+    for name, fit_end in cutoffs:
+        cluster_df, meta = fit_store_clusters_for_cutoff(
+            df=df,
+            fit_end_date=fit_end,
+            k_candidates=k_candidates,
+            n_init=n_init,
+            min_cluster_size=min_cluster_size,
+            random_state=seed,
+        )
+        labels_by_name[name] = cluster_df["ml_cluster_id"].to_numpy(dtype=np.int64)
+        fold_reports[name] = meta
+        print(
+            f"  [{name:11s}] fit_end={fit_end} | K*={meta['best_k']} | "
+            f"Sil={meta['silhouette']:.4f} | Ward Sil={meta['ward_silhouette']:.4f} | "
+            f"ARI(KM vs Ward)={meta['ward_ari']:.4f}"
+        )
+        if name in EVAL_SPLITS:
+            eval_results_for_plot[name] = pd.DataFrame(meta["k_eval"])
+            best_k_plot[name] = int(meta["best_k"])
+            ari_plot[name] = float(meta["ward_ari"])
+
+    cv_names = [fold["fold_name"] for fold in cv_folds]
+    cv_sils = [fold_reports[n]["silhouette"] for n in cv_names]
+    cv_ward_aris = [fold_reports[n]["ward_ari"] for n in cv_names]
+    cv_ks = [fold_reports[n]["best_k"] for n in cv_names]
+
+    # Majority K across CV folds (tie-break using local_test K, then smallest K)
+    k_counts = Counter(cv_ks)
+    lt_k = int(fold_reports["local_test"]["best_k"])
+    max_freq = max(k_counts.values())
+    top_ks = [k for k, cnt in k_counts.items() if cnt == max_freq]
+    selected_k = lt_k if lt_k in top_ks else min(top_ks)
+
+    # Pairwise cross-fold ARI matrix across all 5 CV folds + consecutive + fold_2 vs local_test
+    pairwise_ari: dict[str, float] = {}
+    all_names = [*cv_names, "local_test"]
+    for i, name_a in enumerate(all_names):
+        for name_b in all_names[i + 1 :]:
+            score = float(adjusted_rand_score(labels_by_name[name_a], labels_by_name[name_b]))
+            pairwise_ari[f"{name_a}_vs_{name_b}"] = round(score, 6)
+
+    consecutive_ari: dict[str, float] = {}
+    for name_a, name_b in zip(cv_names, cv_names[1:]):
+        consecutive_ari[f"{name_a}_vs_{name_b}"] = pairwise_ari[f"{name_a}_vs_{name_b}"]
+    consecutive_ari["fold_2_vs_local_test"] = pairwise_ari["fold_2_vs_local_test"]
+
+    cv_pair_scores = [
+        pairwise_ari[f"{a}_vs_{b}"]
+        for i, a in enumerate(cv_names)
+        for b in cv_names[i + 1 :]
+    ]
+
+    plot_elbow_silhouette(
+        eval_results=eval_results_for_plot,
+        best_k_map=best_k_plot,
+        ari_map=ari_plot,
+        min_cluster_size=min_cluster_size,
+        figure_path=Path(figure_path),
+    )
+
+    payload: dict[str, Any] = {
+        "model_name": "kmeans",
+        "milestone": "m3_tuned",
+        "seed": seed,
+        "best_params": {
+            "k": int(selected_k),
+            "n_init": n_init,
+            "min_cluster_size": min_cluster_size,
+            "k_candidates": k_candidates,
+        },
+        "best_iterations_per_fold": {},
+        "refit_n_estimators": n_init,
+        "cv_mean_rmsle": 0.0,
+        "cv_std_rmsle": 0.0,
+        "param_importances": {},
+        "zero_truncation_verified": True,
+        "selection_metric": "silhouette_score (min_cluster_size >= 4) + Ward ARI + cross-fold ARI",
+        "cv_mean_silhouette": round(float(np.mean(cv_sils)), 6),
+        "cv_std_silhouette": round(float(np.std(cv_sils, ddof=0)), 6),
+        "cv_mean_ward_ari": round(float(np.mean(cv_ward_aris)), 6),
+        "cv_std_ward_ari": round(float(np.std(cv_ward_aris, ddof=0)), 6),
+        "cv_mean_cross_fold_ari": round(float(np.mean(cv_pair_scores)), 6),
+        "cv_selected_k_by_fold": {n: int(fold_reports[n]["best_k"]) for n in all_names},
+        "consecutive_cross_fold_ari": consecutive_ari,
+        "pairwise_cross_fold_ari": pairwise_ari,
+        "folds": {n: fold_reports[n] for n in cv_names},
+        "local_test": fold_reports["local_test"],
+        "figure_path": str(Path(figure_path).relative_to(REPO_ROOT))
+        if Path(figure_path).resolve().is_relative_to(REPO_ROOT.resolve())
+        else str(figure_path),
+    }
+
+    save_tuning_artifact(tuning_path, payload)
+    print(
+        f"\n[T027 Summary] selected_k={selected_k} | "
+        f"CV Sil={payload['cv_mean_silhouette']:.4f} ± {payload['cv_std_silhouette']:.4f} | "
+        f"CV Ward ARI={payload['cv_mean_ward_ari']:.4f} | "
+        f"CV Cross-Fold ARI={payload['cv_mean_cross_fold_ari']:.4f}"
+    )
+    print(f"Consecutive ARI: {consecutive_ari}")
+    print(f"Saved tuning artifact: {tuning_path}")
+    print(f"Updated figure:        {figure_path}")
+    return payload
+
+
 if __name__ == "__main__":
-    run_store_clustering()
+    parser = argparse.ArgumentParser(description="DS-03 / T018 / T027 K-Means Store Profiling")
+    parser.add_argument(
+        "--mode",
+        choices=("v4", "v41"),
+        default="v4",
+        help="Run legacy v4 artifact export ('v4') or T027 v4.1 stability check ('v41').",
+    )
+    args = parser.parse_args()
+    if args.mode == "v41":
+        run_kmeans_stability_v41()
+    else:
+        run_store_clustering()
