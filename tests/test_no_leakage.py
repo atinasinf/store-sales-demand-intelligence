@@ -906,3 +906,156 @@ def test_tuning_utils_refit_trees_uses_configured_2017_folds() -> None:
     # mean(400, 500, 502) = 467.333... -> ceil = 468 (unaffected by cv_season / cv_recent_1)
     assert compute_local_test_refit_trees(best_iters, refit_folds=refit_folds) == 468
 
+
+def test_model_lgbm_keeps_lazy_tuning_utils_import() -> None:
+    """Verify importing src.models.model_lgbm never eagerly imports tuning_utils or optuna."""
+    import subprocess
+
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import sys, src.models.model_lgbm as m; "
+            "assert 'optuna' not in sys.modules, 'optuna imported eagerly!'; "
+            "assert 'src.models.tuning_utils' not in sys.modules, 'tuning_utils imported eagerly!'; "
+            "assert hasattr(m, 'run_lgbm_m2_feature_v2')"
+        ),
+    ]
+    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Lazy import check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_m2_winner_selection_strictly_cv5_and_min_delta_gate() -> None:
+    """Verify T024 Mốc 2 winner selection uses CV5 RMSLE only, ignores local_test, and enforces min_delta."""
+    from src.models.model_lgbm import _select_m2_winner
+
+    def _rec(name: str, cv5: float, lt: float, *, td: bool, w: float) -> dict[str, object]:
+        return {
+            "feature_set_name": name,
+            "cv_mean_rmsle": cv5,
+            "local_test_rmsle": lt,
+            "use_time_decay": td,
+            "early_weight": w,
+        }
+
+    # 1. Unweighted tie: X_base_v2 wins by Occam's Razor even if X_full_v2 has much lower local_test.
+    unweighted_tie = {
+        "X_base_v2": _rec("X_base_v2", 0.390000, 0.410000, td=False, w=1.0),
+        "X_full_v2": _rec("X_full_v2", 0.390000, 0.350000, td=False, w=1.0),
+    }
+    w_none, s_none = _select_m2_winner(unweighted_tie, [], min_delta=0.0005)
+    assert w_none["feature_set_name"] == "X_base_v2"
+    assert s_none["decision"] == "not_tested"
+
+    # 2. Improvement < 0.0005 (0.00049) -> rejected even when weighted candidate has vastly better local_test.
+    unweighted = {
+        "X_base_v2": _rec("X_base_v2", 0.391000, 0.405000, td=False, w=1.0),
+        "X_full_v2": _rec("X_full_v2", 0.390500, 0.406000, td=False, w=1.0),
+    }
+    weighted_below = [
+        _rec("X_base_v2", 0.390010, 0.340000, td=True, w=0.4),
+        _rec("X_full_v2", 0.390100, 0.330000, td=True, w=0.3),
+    ]
+    winner_rej, sum_rej = _select_m2_winner(unweighted, weighted_below, min_delta=0.0005)
+    assert sum_rej["decision"] == "rejected"
+    assert winner_rej["feature_set_name"] == "X_full_v2"
+    assert winner_rej["use_time_decay"] is False
+    assert winner_rej["early_weight"] == 1.0
+    assert sum_rej["delta_cv_mean_rmsle"] == pytest.approx(0.00049, abs=1e-9)
+
+    # 3. Improvement == 0.00050 -> kept; on exact CV5 tie among weights, prefer X_base_v2 & larger early_weight.
+    weighted_exact = [
+        _rec("X_full_v2", 0.390000, 0.320000, td=True, w=0.5),
+        _rec("X_base_v2", 0.390000, 0.399000, td=True, w=0.3),
+        _rec("X_base_v2", 0.390000, 0.401000, td=True, w=0.5),
+    ]
+    winner_kept, sum_kept = _select_m2_winner(unweighted, weighted_exact, min_delta=0.0005)
+    assert sum_kept["decision"] == "kept"
+    assert winner_kept["feature_set_name"] == "X_base_v2"
+    assert winner_kept["use_time_decay"] is True
+    assert winner_kept["early_weight"] == 0.5
+    assert sum_kept["delta_cv_mean_rmsle"] == pytest.approx(0.0005, abs=1e-9)
+
+
+def test_m2_unsup_cache_matches_build_full_features_bit_for_bit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Mốc 2 unsupervised array cache invokes build_full_features once and matches bit-for-bit."""
+    import src.models.model_lgbm as model_lgbm
+
+    cfg = load_config(CONFIG_PATH)
+    fold = {f["fold_name"]: f for f in get_cv_folds_v41(cfg)}["cv_season"]
+    ite = pd.Timestamp(fold["inner_train_end"])
+    ivs = pd.Timestamp(fold["inner_val_start"])
+    ive = pd.Timestamp(fold["inner_val_end"])
+    ovs = pd.Timestamp(fold["outer_val_start"])
+    ove = pd.Timestamp(fold["outer_val_end"])
+
+    sample_families = ("GROCERY I", "PRODUCE", "BOOKS")
+    df_sub = pd.read_parquet(
+        PARQUET_PATH, filters=[("family", "in", sample_families)]
+    ).sort_values(["store_nbr", "family", "date"], ignore_index=True)
+    shared_base = build_base_features(df_sub, cfg, feature_version="v2")
+    dates_arr = pd.to_datetime(shared_base["date"]).dt.normalize()
+
+    direct_full = build_full_features(
+        df=df_sub,
+        fit_end_date=ite,
+        config=cfg,
+        feature_version="v2",
+        base_df=shared_base,
+        score_end_date=ive,
+        n_estimators_if=20,
+        n_init_km=10,
+    )
+
+    call_count = 0
+    orig_build_full = model_lgbm.build_full_features
+
+    def _spy_build_full(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_build_full(*args, **kwargs)
+
+    monkeypatch.setattr(model_lgbm, "build_full_features", _spy_build_full)
+
+    cache: dict[tuple[pd.Timestamp, pd.Timestamp | None], tuple[np.ndarray, np.ndarray]] = {}
+    pair_1 = model_lgbm._get_unsupervised_arrays(
+        df=df_sub,
+        cfg=cfg,
+        shared_base=shared_base,
+        fit_end_date=ite,
+        score_end_date=ive,
+        feature_version="v2",
+        n_estimators_if=20,
+        n_init_km=10,
+        unsup_cache=cache,
+    )
+    pair_2 = model_lgbm._get_unsupervised_arrays(
+        df=df_sub,
+        cfg=cfg,
+        shared_base=shared_base,
+        fit_end_date=ite,
+        score_end_date=ive,
+        feature_version="v2",
+        n_estimators_if=20,
+        n_init_km=10,
+        unsup_cache=cache,
+    )
+    assert call_count == 1, f"Expected 1 build_full_features call with cache, got {call_count}"
+    assert np.array_equal(pair_1[0], pair_2[0]) and np.array_equal(pair_1[1], pair_2[1])
+
+    for label, mask in (
+        ("inner_train", dates_arr <= ite),
+        ("inner_val", dates_arr.between(ivs, ive)),
+        ("outer_val", dates_arr.between(ovs, ove)),
+    ):
+        cached_slice = model_lgbm._slice_with_optional_unsupervised(shared_base, mask, pair_2)
+        pd.testing.assert_frame_equal(
+            cached_slice[FULL_FEATURE_COLUMNS_V2],
+            direct_full.loc[mask, FULL_FEATURE_COLUMNS_V2],
+            check_exact=True,
+            obj=f"cached vs direct {label} X_full_v2",
+        )
+
+
