@@ -1,8 +1,9 @@
-"""DS-08 & T021: CatBoost Regressor training, M1 protocol, and Champion Model selection.
+"""DS-08, T021 & T025: CatBoost Regressor (M0 v4, M1 protocol, M2 Feature v2) & Champion selection.
 
 Owner: TV2 | Reviewer: TV3
-Aligned with `config/config.yaml`, `src/features/features_full.py` (DS-05b / T019),
-`src/models/validation.py` (DS-01 / T005), and `src/models/tuning_utils.py` (T006):
+Aligned with `config/config.yaml`, `src/features/features_base.py` (DS-05a / T022),
+`src/features/features_full.py` (DS-05b / T019), `src/models/validation.py` (DS-01 / T005),
+and `src/models/tuning_utils.py` (T006):
   - Mốc 0 (`--milestone m0_v4`): Legacy DS-08 baseline on 2 folds + local_test
     (30 `X_full` v4 features, in-Train 16d inner-val ES, `iterations=1500`), outputting
     `data/artifacts/predictions/catboost.parquet` & `data/artifacts/metrics/catboost.json`.
@@ -15,6 +16,11 @@ Aligned with `config/config.yaml`, `src/features/features_full.py` (DS-05b / T01
       * 100% Train Refit (`<= inner_val_end`) per CV fold using its own `best_iteration`
       * `local_test` Refit (`<= 2017-07-30`) using `ceil(mean(cv_recent_2, fold_1, fold_2))`
       * Saves `data/artifacts/tuning/catboost_m1_protocol.json` without overwriting Mốc 0.
+  - Mốc 2 (`--milestone m2_feature_v2`): T025 Feature v2 upgrade (42 `X_full_v2` columns,
+    same M1 5-fold CV/Refit protocol and default hyperparameters) + per-fold Train-only
+    pre-opening zero filter (`build_train_filter_and_weights`, keeping Store 52 in
+    `cv_season` and keeping all `inner_val`/`outer_val`/`local_test` rows intact), saving
+    `data/artifacts/tuning/catboost_m2_feature_v2.json` without overwriting M0 or M1.
 """
 
 from __future__ import annotations
@@ -35,7 +41,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.features.features_base import build_base_features  # noqa: E402
+from src.features.features_base import (  # noqa: E402
+    build_base_features,
+    build_train_filter_and_weights,
+    get_base_columns,
+)
 from src.features.features_full import (  # noqa: E402
     build_full_features,
     get_full_columns,
@@ -59,6 +69,12 @@ DEFAULT_M1_TUNING_PATH = (
 )
 DEFAULT_M1_PRED_PATH = (
     REPO_ROOT / "data" / "artifacts" / "predictions" / "catboost_m1_protocol.parquet"
+)
+DEFAULT_M2_TUNING_PATH = (
+    REPO_ROOT / "data" / "artifacts" / "tuning" / "catboost_m2_feature_v2.json"
+)
+DEFAULT_M2_PRED_PATH = (
+    REPO_ROOT / "data" / "artifacts" / "predictions" / "catboost_m2_feature_v2.parquet"
 )
 DEFAULT_LGBM_METRICS_PATH = REPO_ROOT / "data" / "artifacts" / "metrics" / "lightgbm.json"
 
@@ -125,11 +141,87 @@ def _make_model(seed: int, device: str = "cpu") -> CatBoostRegressor:
     )
 
 
-def _make_catboost_pool(df: pd.DataFrame, feature_version: str = "v4") -> Pool:
-    """Build a CatBoost Pool on `log1p(sales)` with string-cast categoricals."""
+def _make_catboost_pool(
+    df: pd.DataFrame,
+    feature_version: str = "v4",
+    sample_weight: np.ndarray | None = None,
+) -> Pool:
+    """Build a CatBoost Pool on `log1p(sales)` with string-cast categoricals and optional weights."""
     x = _prepare_features(df, feature_version=feature_version)
     y_log = np.log1p(np.clip(df["sales"].to_numpy(dtype=float), 0.0, None))
-    return Pool(data=x, label=y_log, cat_features=CAT_FEATURES)
+    if sample_weight is not None:
+        assert len(sample_weight) == len(df), (
+            f"sample_weight length {len(sample_weight)} != rows {len(df)}"
+        )
+        assert bool(np.isfinite(sample_weight).all()), "Non-finite sample_weight!"
+        assert bool((sample_weight > 0).all()), "Non-positive sample_weight!"
+    return Pool(data=x, label=y_log, cat_features=CAT_FEATURES, weight=sample_weight)
+
+
+def _validate_feature_schema(feature_version: str) -> list[str]:
+    """Verify exact feature count and ban leakage-prone or non-feature columns."""
+    expected_base_counts = {"v4": 28, "v2": 40}
+    expected_full_counts = {"v4": 30, "v2": 42}
+    if feature_version not in expected_full_counts:
+        raise ValueError(f"Unsupported feature_version '{feature_version}'")
+
+    base_cols = get_base_columns(feature_version)
+    full_cols = get_full_columns(feature_version)
+    assert len(base_cols) == expected_base_counts[feature_version], (
+        f"Expected {expected_base_counts[feature_version]} base cols for {feature_version}, "
+        f"got {len(base_cols)}"
+    )
+    assert len(full_cols) == expected_full_counts[feature_version], (
+        f"Expected {expected_full_counts[feature_version]} full cols for {feature_version}, "
+        f"got {len(full_cols)}"
+    )
+
+    banned = {
+        "promo_lead_1",
+        "transactions_day",
+        "is_anomaly_day",
+        "dcoilwtico_ffill",
+        "is_missing_day",
+        "first_positive_sale_date",
+        "sample_weight",
+        "orig_cluster_kaggle",
+    }
+    assert banned.isdisjoint(full_cols), f"Banned columns in {feature_version}: {banned & set(full_cols)}"
+    if feature_version == "v2":
+        assert "is_event_clean" in full_cols, "Missing 'is_event_clean' in Feature v2!"
+        assert "is_event" not in full_cols, "Legacy 'is_event' must be replaced in Feature v2!"
+    return full_cols
+
+
+def _prepare_training_subset(
+    train_df: pd.DataFrame,
+    feature_version: str,
+    filter_pre_opening: bool = True,
+    use_time_decay: bool = False,
+    early_weight: float = 0.4,
+) -> tuple[pd.DataFrame, np.ndarray | None]:
+    """Apply Train-only pre-opening zero filter (v2) and align sample weights if enabled."""
+    if feature_version == "v4":
+        return train_df, None
+    if feature_version != "v2":
+        raise ValueError(f"Unsupported feature_version '{feature_version}'")
+
+    keep, weights = build_train_filter_and_weights(
+        train_df=train_df,
+        filter_pre_opening=filter_pre_opening,
+        use_time_decay=use_time_decay,
+        early_weight=early_weight,
+    )
+    assert keep.index.equals(train_df.index), "Train filter mask index mismatch!"
+    filtered_train = train_df.loc[keep]
+    filtered_weights = weights[keep.to_numpy(dtype=bool)] if use_time_decay else None
+
+    assert len(filtered_train) > 0, "Training subset became empty after pre-opening filter!"
+    if filtered_weights is not None:
+        assert len(filtered_weights) == len(filtered_train)
+        assert bool(np.isfinite(filtered_weights).all())
+        assert bool((filtered_weights > 0).all())
+    return filtered_train, filtered_weights
 
 
 def _predict_and_score(
@@ -305,14 +397,18 @@ def _run_catboost_cv_fold_v41(
     base_params: dict[str, Any],
     unsup_params: dict[str, Any],
     feature_version: str = "v4",
+    use_time_decay: bool = False,
+    early_weight: float = 0.4,
     seed: int = 42,
     device: str = "cpu",
+    dry_run: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Run one T021 5-fold CV split: leak-free inner ES -> 100% Train Refit -> outer_val eval."""
+    """Run one v4.1 5-fold CV split: leak-free inner ES -> 100% Train Refit -> outer_val eval."""
     fold_name = str(fold["fold_name"])
     cv_cfg = cfg["v41"]["cv"]
     expected_inner_val_rows = int(cv_cfg["inner_val_days"]) * EXPECTED_N_STORES * EXPECTED_N_FAMILIES
     expected_outer_val_rows = int(cv_cfg["horizon_days"]) * EXPECTED_N_STORES * EXPECTED_N_FAMILIES
+    filter_pre_opening = feature_version == "v2"
 
     # Stage A: Early Stopping on inner_train -> inner_val (unsupervised fit <= inner_train_end)
     full_es = build_full_features(
@@ -335,41 +431,64 @@ def _run_catboost_cv_fold_v41(
         f"Expected {expected_inner_val_rows} inner_val rows in '{fold_name}', got {int(inner_val_mask.sum())}"
     )
 
-    train_pool = _make_catboost_pool(full_es.loc[inner_train_mask], feature_version=feature_version)
+    inner_train_raw = full_es.loc[inner_train_mask]
+    n_inner_train_before = int(len(inner_train_raw))
+    inner_train_df, inner_weights = _prepare_training_subset(
+        train_df=inner_train_raw,
+        feature_version=feature_version,
+        filter_pre_opening=filter_pre_opening,
+        use_time_decay=use_time_decay,
+        early_weight=early_weight,
+    )
+    n_inner_train_after = int(len(inner_train_df))
+    store52_inner_rows = int((inner_train_df["store_nbr"] == 52).sum())
+
+    train_pool = _make_catboost_pool(
+        inner_train_df, feature_version=feature_version, sample_weight=inner_weights
+    )
     eval_pool = _make_catboost_pool(full_es.loc[inner_val_mask], feature_version=feature_version)
-    n_inner_train_rows = int(inner_train_mask.sum())
     n_inner_val_rows = int(inner_val_mask.sum())
-    del full_es
+    del full_es, inner_train_raw, inner_train_df, inner_weights
     gc.collect()
 
-    from src.models.tuning_utils import (
-        fit_catboost_no_truncation,
-        is_zero_truncation_verified,
-    )
+    if dry_run:
+        best_iter = 1
+        tree_budget = int(cv_cfg["init_trees"])
+        verified = True
+        es_seconds = 0.0
+    else:
+        from src.models.tuning_utils import (
+            fit_catboost_no_truncation,
+            is_zero_truncation_verified,
+        )
 
-    es_params = {**base_params, **_device_kwargs(device)}
-    t_es = time.perf_counter()
-    model_es, best_iter = fit_catboost_no_truncation(
-        params=es_params,
-        train_pool=train_pool,
-        eval_pool=eval_pool,
-        init_trees=int(cv_cfg["init_trees"]),
-        max_trees_cap=int(cv_cfg["max_trees_cap"]),
-        early_stop=int(cv_cfg["early_stopping_rounds"]),
-        random_seed=seed,
-    )
-    es_seconds = float(time.perf_counter() - t_es)
-    tree_budget = int(model_es.get_param("iterations"))
-    verified = is_zero_truncation_verified(
-        model_es, best_iter, early_stop=int(cv_cfg["early_stopping_rounds"])
-    )
-    del train_pool, eval_pool, model_es
+        es_params = {**base_params, **_device_kwargs(device)}
+        t_es = time.perf_counter()
+        model_es, best_iter = fit_catboost_no_truncation(
+            params=es_params,
+            train_pool=train_pool,
+            eval_pool=eval_pool,
+            init_trees=int(cv_cfg["init_trees"]),
+            max_trees_cap=int(cv_cfg["max_trees_cap"]),
+            early_stop=int(cv_cfg["early_stopping_rounds"]),
+            random_seed=seed,
+        )
+        es_seconds = float(time.perf_counter() - t_es)
+        tree_budget = int(model_es.get_param("iterations"))
+        verified = is_zero_truncation_verified(
+            model_es, best_iter, early_stop=int(cv_cfg["early_stopping_rounds"])
+        )
+        del model_es
+
+    del train_pool, eval_pool
     gc.collect()
 
-    print(
-        f"  [{fold_name}] ES done: best_iter={best_iter}/{tree_budget} | "
-        f"verified={verified} | es_time={es_seconds:.2f}s"
-    )
+    if not dry_run:
+        print(
+            f"  [{fold_name}] ES done: best_iter={best_iter}/{tree_budget} | "
+            f"verified={verified} | inner_train={n_inner_train_before:,}->{n_inner_train_after:,} | "
+            f"es_time={es_seconds:.2f}s"
+        )
     if not verified:
         failed_metrics = {
             "fold_name": fold_name,
@@ -378,9 +497,13 @@ def _run_catboost_cv_fold_v41(
             "refit_n_estimators": None,
             "rmsle": None,
             "mae": None,
-            "n_inner_train_rows": n_inner_train_rows,
+            "n_inner_train_rows_before_filter": n_inner_train_before,
+            "n_inner_train_rows": n_inner_train_after,
+            "n_inner_train_rows_removed": n_inner_train_before - n_inner_train_after,
             "n_inner_val_rows": n_inner_val_rows,
+            "n_train_rows_before_filter": None,
             "n_train_rows": None,
+            "n_train_rows_removed": None,
             "n_eval_rows": 0,
             "es_seconds": float(es_seconds),
             "refit_seconds": 0.0,
@@ -389,7 +512,7 @@ def _run_catboost_cv_fold_v41(
         }
         return pd.DataFrame(columns=PRED_COLUMNS), failed_metrics
 
-    # Stage B: 100% Train Refit up to inner_val_end -> evaluate outer_val
+    # Stage B: 100% Train Refit up to inner_val_end (recompute pre-opening filter!) -> evaluate outer_val
     full_refit = build_full_features(
         df=raw_df,
         fit_end_date=fold["inner_val_end"],
@@ -408,27 +531,59 @@ def _run_catboost_cv_fold_v41(
         f"Expected {expected_outer_val_rows} outer_val rows in '{fold_name}', got {int(outer_val_mask.sum())}"
     )
 
-    refit_pool = _make_catboost_pool(full_refit.loc[refit_mask], feature_version=feature_version)
+    refit_raw = full_refit.loc[refit_mask]
+    n_refit_before = int(len(refit_raw))
+    refit_df, refit_weights = _prepare_training_subset(
+        train_df=refit_raw,
+        feature_version=feature_version,
+        filter_pre_opening=filter_pre_opening,
+        use_time_decay=use_time_decay,
+        early_weight=early_weight,
+    )
+    n_refit_after = int(len(refit_df))
+    store52_refit_rows = int((refit_df["store_nbr"] == 52).sum())
+
+    refit_pool = _make_catboost_pool(
+        refit_df, feature_version=feature_version, sample_weight=refit_weights
+    )
     outer_df = full_refit.loc[outer_val_mask].copy()
-    n_refit_rows = int(refit_mask.sum())
-    del full_refit
+    del full_refit, refit_raw, refit_df, refit_weights
     gc.collect()
 
-    t_rf = time.perf_counter()
-    refit_model = _fit_catboost_refit(
-        params=base_params,
-        refit_pool=refit_pool,
-        n_trees=best_iter,
-        seed=seed,
-        device=device,
-    )
-    refit_seconds = float(time.perf_counter() - t_rf)
+    if dry_run:
+        outer_x = _prepare_features(outer_df, feature_version=feature_version)
+        assert outer_x.shape == (expected_outer_val_rows, len(get_full_columns(feature_version)))
+        refit_seconds = 0.0
+        fold_rmsle: float | None = None
+        fold_mae: float | None = None
+        outer_pred = pd.DataFrame(columns=PRED_COLUMNS)
+        n_eval_rows = int(len(outer_df))
+        print(
+            f"  [DRY-RUN {fold_name}] inner_train={n_inner_train_before:,}->{n_inner_train_after:,} "
+            f"(Store52={store52_inner_rows:,}) | inner_val={n_inner_val_rows:,} | "
+            f"refit={n_refit_before:,}->{n_refit_after:,} (Store52={store52_refit_rows:,}) | "
+            f"outer_val={n_eval_rows:,} | cols={outer_x.shape[1]}"
+        )
+        del outer_x
+    else:
+        t_rf = time.perf_counter()
+        refit_model = _fit_catboost_refit(
+            params=base_params,
+            refit_pool=refit_pool,
+            n_trees=best_iter,
+            seed=seed,
+            device=device,
+        )
+        refit_seconds = float(time.perf_counter() - t_rf)
 
-    outer_pred, fold_rmsle, fold_mae = _predict_and_score(
-        refit_model, outer_df, split_name=fold_name, feature_version=feature_version
-    )
-    assert len(outer_pred) == expected_outer_val_rows
-    del refit_pool, refit_model, outer_df
+        outer_pred, fold_rmsle, fold_mae = _predict_and_score(
+            refit_model, outer_df, split_name=fold_name, feature_version=feature_version
+        )
+        assert len(outer_pred) == expected_outer_val_rows
+        n_eval_rows = int(len(outer_pred))
+        del refit_model
+
+    del refit_pool, outer_df
     gc.collect()
 
     fold_metrics = {
@@ -436,12 +591,18 @@ def _run_catboost_cv_fold_v41(
         "best_iteration": int(best_iter),
         "tree_budget": int(tree_budget),
         "refit_n_estimators": int(best_iter),
-        "rmsle": float(fold_rmsle),
-        "mae": float(fold_mae),
-        "n_inner_train_rows": n_inner_train_rows,
+        "rmsle": None if fold_rmsle is None else float(fold_rmsle),
+        "mae": None if fold_mae is None else float(fold_mae),
+        "n_inner_train_rows_before_filter": n_inner_train_before,
+        "n_inner_train_rows": n_inner_train_after,
+        "n_inner_train_rows_removed": n_inner_train_before - n_inner_train_after,
         "n_inner_val_rows": n_inner_val_rows,
-        "n_train_rows": n_refit_rows,
-        "n_eval_rows": int(len(outer_pred)),
+        "n_train_rows_before_filter": n_refit_before,
+        "n_train_rows": n_refit_after,
+        "n_train_rows_removed": n_refit_before - n_refit_after,
+        "n_eval_rows": n_eval_rows,
+        "store52_inner_train_rows": store52_inner_rows,
+        "store52_refit_rows": store52_refit_rows,
         "es_seconds": float(es_seconds),
         "refit_seconds": float(refit_seconds),
         "fit_seconds": float(es_seconds + refit_seconds),
@@ -461,11 +622,15 @@ def _run_catboost_local_test_v41(
     local_test_trees: int,
     refit_folds: list[str],
     feature_version: str = "v4",
+    use_time_decay: bool = False,
+    early_weight: float = 0.4,
     seed: int = 42,
     device: str = "cpu",
+    dry_run: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Train final M1 CatBoost Refit on <= local_test.train_end and score local_test once."""
+    """Train final v4.1 CatBoost Refit on <= local_test.train_end and score local_test once."""
     expected_lt_rows = int(lt_split["horizon_days"]) * EXPECTED_N_STORES * EXPECTED_N_FAMILIES
+    filter_pre_opening = feature_version == "v2"
 
     full_lt = build_full_features(
         df=raw_df,
@@ -487,27 +652,57 @@ def _run_catboost_local_test_v41(
         f"Expected {expected_lt_rows} local_test rows, got {int(lt_eval_mask.sum())}"
     )
 
-    lt_pool = _make_catboost_pool(full_lt.loc[lt_train_mask], feature_version=feature_version)
+    lt_train_raw = full_lt.loc[lt_train_mask]
+    n_train_before = int(len(lt_train_raw))
+    lt_train_df, lt_weights = _prepare_training_subset(
+        train_df=lt_train_raw,
+        feature_version=feature_version,
+        filter_pre_opening=filter_pre_opening,
+        use_time_decay=use_time_decay,
+        early_weight=early_weight,
+    )
+    n_train_after = int(len(lt_train_df))
+    store52_lt_rows = int((lt_train_df["store_nbr"] == 52).sum())
+
+    lt_pool = _make_catboost_pool(
+        lt_train_df, feature_version=feature_version, sample_weight=lt_weights
+    )
     lt_eval_df = full_lt.loc[lt_eval_mask].copy()
-    n_train_rows = int(lt_train_mask.sum())
-    del full_lt
+    del full_lt, lt_train_raw, lt_train_df, lt_weights
     gc.collect()
 
-    t_lt = time.perf_counter()
-    lt_model = _fit_catboost_refit(
-        params=base_params,
-        refit_pool=lt_pool,
-        n_trees=local_test_trees,
-        seed=seed,
-        device=device,
-    )
-    lt_fit_seconds = float(time.perf_counter() - t_lt)
+    if dry_run:
+        lt_x = _prepare_features(lt_eval_df, feature_version=feature_version)
+        assert lt_x.shape == (expected_lt_rows, len(get_full_columns(feature_version)))
+        lt_fit_seconds = 0.0
+        lt_rmsle: float | None = None
+        lt_mae: float | None = None
+        lt_pred = pd.DataFrame(columns=PRED_COLUMNS)
+        n_eval_rows = int(len(lt_eval_df))
+        print(
+            f"  [DRY-RUN local_test] train={n_train_before:,}->{n_train_after:,} "
+            f"(Store52={store52_lt_rows:,}) | eval={n_eval_rows:,} | cols={lt_x.shape[1]}"
+        )
+        del lt_x
+    else:
+        t_lt = time.perf_counter()
+        lt_model = _fit_catboost_refit(
+            params=base_params,
+            refit_pool=lt_pool,
+            n_trees=local_test_trees,
+            seed=seed,
+            device=device,
+        )
+        lt_fit_seconds = float(time.perf_counter() - t_lt)
 
-    lt_pred, lt_rmsle, lt_mae = _predict_and_score(
-        lt_model, lt_eval_df, split_name="local_test", feature_version=feature_version
-    )
-    assert len(lt_pred) == expected_lt_rows
-    del lt_pool, lt_model, lt_eval_df
+        lt_pred, lt_rmsle, lt_mae = _predict_and_score(
+            lt_model, lt_eval_df, split_name="local_test", feature_version=feature_version
+        )
+        assert len(lt_pred) == expected_lt_rows
+        n_eval_rows = int(len(lt_pred))
+        del lt_model
+
+    del lt_pool, lt_eval_df
     gc.collect()
 
     lt_metrics = {
@@ -518,10 +713,13 @@ def _run_catboost_local_test_v41(
         "test_end": str(lt_split["test_end"]),
         "refit_folds": list(refit_folds),
         "refit_n_estimators": int(local_test_trees),
-        "rmsle": float(lt_rmsle),
-        "mae": float(lt_mae),
-        "n_train_rows": n_train_rows,
-        "n_eval_rows": int(len(lt_pred)),
+        "rmsle": None if lt_rmsle is None else float(lt_rmsle),
+        "mae": None if lt_mae is None else float(lt_mae),
+        "n_train_rows_before_filter": n_train_before,
+        "n_train_rows": n_train_after,
+        "n_train_rows_removed": n_train_before - n_train_after,
+        "n_eval_rows": n_eval_rows,
+        "store52_train_rows": store52_lt_rows,
         "fit_seconds": float(lt_fit_seconds),
     }
     return lt_pred, lt_metrics
@@ -699,14 +897,33 @@ def run_catboost(
     return preds_df, metrics
 
 
-def run_catboost_m1_protocol(
+def _run_catboost_v41_protocol(
+    milestone: str,
     config_path: str | Path = DEFAULT_CONFIG_PATH,
     dataset_path: str | Path = DEFAULT_DATASET_PATH,
-    tuning_path: str | Path = DEFAULT_M1_TUNING_PATH,
+    tuning_path: str | Path | None = None,
     pred_path: str | Path | None = None,
     device: str = "cpu",
+    dry_run: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Run T021 CatBoost Mốc 1 across 5-fold CV + Refit + local_test without touching Mốc 0."""
+    """Shared orchestrator for T021 (`m1_protocol`) and T025 (`m2_feature_v2`)."""
+    expected_versions = {
+        "m1_protocol": "v4",
+        "m2_feature_v2": "v2",
+    }
+    default_tuning_paths = {
+        "m1_protocol": DEFAULT_M1_TUNING_PATH,
+        "m2_feature_v2": DEFAULT_M2_TUNING_PATH,
+    }
+    task_tags = {
+        "m1_protocol": "T021 CatBoost M1",
+        "m2_feature_v2": "T025 CatBoost M2",
+    }
+    if milestone not in expected_versions:
+        raise ValueError(
+            f"Unsupported v4.1 protocol milestone '{milestone}'; expected one of {tuple(expected_versions)}"
+        )
+
     from src.models.tuning_utils import (
         compute_local_test_refit_trees,
         save_tuning_artifact,
@@ -720,10 +937,26 @@ def run_catboost_m1_protocol(
 
     seed = int(tuning_cfg["seed"])
     feature_version = str(
-        cfg["v41"]["milestones"]["feature_version_by_milestone"]["m1_protocol"]
+        cfg["v41"]["milestones"]["feature_version_by_milestone"][milestone]
     )
-    if feature_version != "v4":
-        raise ValueError(f"T021 Mốc 1 requires feature_version='v4', got '{feature_version}'")
+    if feature_version != expected_versions[milestone]:
+        raise ValueError(
+            f"Milestone '{milestone}' requires feature_version='{expected_versions[milestone]}', "
+            f"got '{feature_version}'"
+        )
+
+    full_cols = _validate_feature_schema(feature_version)
+    feature_set = "X_full_v2" if feature_version == "v2" else "X_full"
+    v2_cfg = cfg["v41"]["features_v2"]
+    use_time_decay = (
+        feature_version == "v2" and bool(v2_cfg["time_decay_weight"]["enabled"])
+    )
+    early_weight = 0.4
+    filter_pre_opening = feature_version == "v2"
+    out_tuning_path = (
+        default_tuning_paths[milestone] if tuning_path is None else Path(tuning_path)
+    )
+    tag = task_tags[milestone]
 
     base_params: dict[str, Any] = {
         "depth": DEPTH,
@@ -732,13 +965,19 @@ def run_catboost_m1_protocol(
     }
     unsup_params = _build_unsupervised_params(cfg)
 
+    print(
+        f"[{tag}] milestone={milestone} | feature_version={feature_version} | "
+        f"feature_set={feature_set} | n_features={len(full_cols)} | device={device} | "
+        f"filter_pre_opening={filter_pre_opening} | use_time_decay={use_time_decay} | "
+        f"dry_run={dry_run}"
+    )
+
     t_total = time.perf_counter()
     raw_df, base_df, is_missing_arr = _load_dataset_and_base(
         dataset_path, cfg, feature_version=feature_version
     )
     assert int(raw_df["store_nbr"].nunique()) == EXPECTED_N_STORES
     assert int(raw_df["family"].nunique()) == EXPECTED_N_FAMILIES
-    assert len(get_full_columns(feature_version)) == 30
 
     fold_frames: list[pd.DataFrame] = []
     fold_results: dict[str, dict[str, Any]] = {}
@@ -747,18 +986,23 @@ def run_catboost_m1_protocol(
     fold_maes: list[float] = []
 
     def _abort_on_truncation(failed_fold_names: list[str]) -> None:
-        t_path = Path(tuning_path)
-        diag_path = t_path.with_name(f"{t_path.stem}_diagnostic.json")
+        diag_path = out_tuning_path.with_name(f"{out_tuning_path.stem}_diagnostic.json")
         diag_payload: dict[str, Any] = {
             "status": "aborted_zero_truncation_failed",
             "aborted_model_name": "catboost",
-            "aborted_milestone": "m1_protocol",
+            "aborted_milestone": milestone,
             "feature_version": feature_version,
-            "feature_set": "X_full",
+            "feature_set": feature_set,
             "seed": seed,
             "device": device,
             "best_params": base_params,
             "unsupervised_params": unsup_params,
+            "training_policy": {
+                "filter_pre_opening": filter_pre_opening,
+                "use_time_decay": use_time_decay,
+                "early_weight": early_weight if use_time_decay else None,
+            },
+            "n_features": len(full_cols),
             "failed_folds": failed_fold_names,
             "best_iterations_per_fold": best_iterations,
             "zero_truncation_verified": False,
@@ -767,16 +1011,17 @@ def run_catboost_m1_protocol(
         }
         save_tuning_artifact(diag_path, diag_payload)
         raise RuntimeError(
-            f"T021 Mốc 1 aborted before local_test: zero_truncation_verified=False "
+            f"{tag} aborted before local_test: zero_truncation_verified=False "
             f"on fold(s) {failed_fold_names}. Diagnostic saved to {diag_path}"
         )
 
     for idx, fold in enumerate(folds, start=1):
         fold_name = str(fold["fold_name"])
+        mode_note = "DRY-RUN" if dry_run else f"device={device}"
         print(
-            f"\n=== [T021 CatBoost M1 | {idx}/{len(folds)}] '{fold_name}' "
+            f"\n=== [{tag} | {idx}/{len(folds)}] '{fold_name}' "
             f"(ES <= {fold['inner_train_end']} -> Refit <= {fold['inner_val_end']} -> "
-            f"Outer {fold['outer_val_start']}..{fold['outer_val_end']}, device={device}) ==="
+            f"Outer {fold['outer_val_start']}..{fold['outer_val_end']}, {mode_note}) ==="
         )
         outer_pred, fm = _run_catboost_cv_fold_v41(
             raw_df=raw_df,
@@ -787,37 +1032,45 @@ def run_catboost_m1_protocol(
             base_params=base_params,
             unsup_params=unsup_params,
             feature_version=feature_version,
+            use_time_decay=use_time_decay,
+            early_weight=early_weight,
             seed=seed,
             device=device,
+            dry_run=dry_run,
         )
         fold_results[fold_name] = fm
         best_iterations[fold_name] = int(fm["best_iteration"])
-        if not bool(fm["zero_truncation_verified"]):
-            _abort_on_truncation([fold_name])
+        if not dry_run:
+            if not bool(fm["zero_truncation_verified"]):
+                _abort_on_truncation([fold_name])
 
-        fold_frames.append(outer_pred)
-        fold_rmsles.append(float(fm["rmsle"]))
-        fold_maes.append(float(fm["mae"]))
+            fold_frames.append(outer_pred)
+            fold_rmsles.append(float(fm["rmsle"]))
+            fold_maes.append(float(fm["mae"]))
 
-        print(
-            f"[{fold_name}] best_iter={fm['best_iteration']}/{fm['tree_budget']} | "
-            f"verified={fm['zero_truncation_verified']} | "
-            f"RMSLE={fm['rmsle']:.6f} | MAE={fm['mae']:.4f} | fit={fm['fit_seconds']:.2f}s"
-        )
+            print(
+                f"[{fold_name}] best_iter={fm['best_iteration']}/{fm['tree_budget']} | "
+                f"verified={fm['zero_truncation_verified']} | "
+                f"train={fm['n_train_rows_before_filter']:,}->{fm['n_train_rows']:,} | "
+                f"RMSLE={fm['rmsle']:.6f} | MAE={fm['mae']:.4f} | fit={fm['fit_seconds']:.2f}s"
+            )
 
-    failed_folds = [
-        name for name, res in fold_results.items() if not bool(res["zero_truncation_verified"])
-    ]
-    if failed_folds or len(fold_results) != len(folds):
-        _abort_on_truncation(failed_folds)
+    if not dry_run:
+        failed_folds = [
+            name for name, res in fold_results.items() if not bool(res["zero_truncation_verified"])
+        ]
+        if failed_folds or len(fold_results) != len(folds):
+            _abort_on_truncation(failed_folds)
 
     refit_folds = [str(f) for f in cv_cfg["refit_local_test_folds"]]
-    local_test_trees = compute_local_test_refit_trees(
-        best_iterations, refit_folds=refit_folds
+    local_test_trees = (
+        1
+        if dry_run
+        else compute_local_test_refit_trees(best_iterations, refit_folds=refit_folds)
     )
     print(
-        f"\n=== [T021 CatBoost M1 | local_test] Refit <= {lt_split['train_end']} "
-        f"with {local_test_trees} trees from {refit_folds} (device={device}) ==="
+        f"\n=== [{tag} | local_test] Refit <= {lt_split['train_end']} "
+        f"({'DRY-RUN' if dry_run else f'{local_test_trees} trees from {refit_folds}, device={device}'}) ==="
     )
     lt_pred, lt_metrics = _run_catboost_local_test_v41(
         raw_df=raw_df,
@@ -830,19 +1083,45 @@ def run_catboost_m1_protocol(
         local_test_trees=local_test_trees,
         refit_folds=refit_folds,
         feature_version=feature_version,
+        use_time_decay=use_time_decay,
+        early_weight=early_weight,
         seed=seed,
         device=device,
-    )
-    print(
-        f"[local_test] trees={local_test_trees} | RMSLE={lt_metrics['rmsle']:.6f} | "
-        f"MAE={lt_metrics['mae']:.4f} | fit={lt_metrics['fit_seconds']:.2f}s"
+        dry_run=dry_run,
     )
 
     total_wall_seconds = float(time.perf_counter() - t_total)
+    if dry_run:
+        dry_payload: dict[str, Any] = {
+            "dry_run": True,
+            "model_name": "catboost",
+            "milestone": milestone,
+            "feature_version": feature_version,
+            "feature_set": feature_set,
+            "n_features": len(full_cols),
+            "training_policy": {
+                "filter_pre_opening": filter_pre_opening,
+                "use_time_decay": use_time_decay,
+                "early_weight": early_weight if use_time_decay else None,
+            },
+            "total_wall_seconds": round(total_wall_seconds, 4),
+            "folds": fold_results,
+            "local_test": lt_metrics,
+        }
+        return pd.DataFrame(columns=PRED_COLUMNS), dry_payload
+
+    print(
+        f"[local_test] trees={local_test_trees} | "
+        f"train={lt_metrics['n_train_rows_before_filter']:,}->{lt_metrics['n_train_rows']:,} | "
+        f"RMSLE={lt_metrics['rmsle']:.6f} | MAE={lt_metrics['mae']:.4f} | "
+        f"fit={lt_metrics['fit_seconds']:.2f}s"
+    )
+
+    pred_label = f"catboost_{milestone}.parquet"
     all_preds = _finalize_predictions_frame(
         [*fold_frames, lt_pred],
         expected_rows=(len(folds) + 1) * EXPECTED_EVAL_ROWS_16D,
-        artifact_label="catboost_m1_protocol.parquet",
+        artifact_label=pred_label,
     )
 
     cv_mean_rmsle = float(np.mean(fold_rmsles))
@@ -851,13 +1130,19 @@ def run_catboost_m1_protocol(
 
     payload: dict[str, Any] = {
         "model_name": "catboost",
-        "milestone": "m1_protocol",
+        "milestone": milestone,
         "feature_version": feature_version,
-        "feature_set": "X_full",
+        "feature_set": feature_set,
         "seed": seed,
         "device": device,
         "best_params": base_params,
         "unsupervised_params": unsup_params,
+        "training_policy": {
+            "filter_pre_opening": filter_pre_opening,
+            "use_time_decay": use_time_decay,
+            "early_weight": early_weight if use_time_decay else None,
+        },
+        "n_features": len(full_cols),
         "best_iterations_per_fold": best_iterations,
         "refit_n_estimators": int(local_test_trees),
         "cv_mean_rmsle": cv_mean_rmsle,
@@ -874,7 +1159,7 @@ def run_catboost_m1_protocol(
         "folds": fold_results,
         "local_test": lt_metrics,
     }
-    save_tuning_artifact(tuning_path, payload)
+    save_tuning_artifact(out_tuning_path, payload)
 
     if pred_path is not None:
         p_out = Path(pred_path)
@@ -884,14 +1169,57 @@ def run_catboost_m1_protocol(
     return all_preds, payload
 
 
+def run_catboost_m1_protocol(
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    dataset_path: str | Path = DEFAULT_DATASET_PATH,
+    tuning_path: str | Path = DEFAULT_M1_TUNING_PATH,
+    pred_path: str | Path | None = None,
+    device: str = "cpu",
+    dry_run: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Run T021 CatBoost Mốc 1 across 5-fold CV + Refit + local_test without touching Mốc 0."""
+    return _run_catboost_v41_protocol(
+        milestone="m1_protocol",
+        config_path=config_path,
+        dataset_path=dataset_path,
+        tuning_path=tuning_path,
+        pred_path=pred_path,
+        device=device,
+        dry_run=dry_run,
+    )
+
+
+def run_catboost_m2_feature_v2(
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    dataset_path: str | Path = DEFAULT_DATASET_PATH,
+    tuning_path: str | Path = DEFAULT_M2_TUNING_PATH,
+    pred_path: str | Path | None = None,
+    device: str = "cpu",
+    dry_run: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Run T025 CatBoost Mốc 2 (Feature v2 + Train pre-opening filter) without touching M0/M1."""
+    return _run_catboost_v41_protocol(
+        milestone="m2_feature_v2",
+        config_path=config_path,
+        dataset_path=dataset_path,
+        tuning_path=tuning_path,
+        pred_path=pred_path,
+        device=device,
+        dry_run=dry_run,
+    )
+
+
 def _parse_args() -> argparse.Namespace:
-    """Parse CLI arguments selecting Mốc 0 vs Mốc 1 and CPU vs GPU execution."""
-    parser = argparse.ArgumentParser(description="DS-08 / T021 CatBoost Regressor")
+    """Parse CLI arguments selecting Mốc 0/1/2, CPU/GPU backend, predictions, and dry-run."""
+    parser = argparse.ArgumentParser(description="DS-08 / T021 / T025 CatBoost Regressor")
     parser.add_argument(
         "--milestone",
-        choices=("m0_v4", "m1_protocol"),
+        choices=("m0_v4", "m1_protocol", "m2_feature_v2"),
         default="m0_v4",
-        help="Run legacy Mốc 0 baseline ('m0_v4') or T021 5-fold Mốc 1 ('m1_protocol').",
+        help=(
+            "Run legacy Mốc 0 ('m0_v4'), T021 5-fold Mốc 1 ('m1_protocol'), "
+            "or T025 Feature v2 Mốc 2 ('m2_feature_v2')."
+        ),
     )
     parser.add_argument(
         "--device",
@@ -902,14 +1230,52 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save-predictions",
         action="store_true",
-        help="In m1_protocol mode, also write predictions to catboost_m1_protocol.parquet.",
+        help="In m1_protocol / m2_feature_v2 modes, also write predictions Parquet.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run full feature prep, Train filtering, and Pool checks without calling .fit() or saving JSON.",
     )
     return parser.parse_args()
+
+
+def _print_v41_summary(
+    tag: str,
+    preds: pd.DataFrame,
+    payload: dict[str, Any],
+    tuning_path: Path,
+    pred_out: Path | None,
+) -> None:
+    """Print standardized summary for dry-run or full v4.1 CatBoost execution."""
+    if payload.get("dry_run"):
+        print(
+            f"\n[{tag} DRY-RUN PASSED] feature_version={payload['feature_version']} | "
+            f"n_features={payload['n_features']} | folds={len(payload['folds'])} + local_test | "
+            f"wall={payload['total_wall_seconds']:.2f}s (no files written)"
+        )
+        return
+
+    print(
+        f"\n[{tag} Summary] rows={len(preds):,} | n_features={payload['n_features']} | "
+        f"device={payload['device']} | "
+        f"cv_mean_rmsle={payload['cv_mean_rmsle']:.6f} ± {payload['cv_std_rmsle']:.6f} | "
+        f"local_test_rmsle={payload['local_test_rmsle']:.6f} | "
+        f"local_test_mae={payload['local_test_mae']:.4f} | "
+        f"local_test_trees={payload['refit_n_estimators']} | "
+        f"zero_truncation_verified={payload['zero_truncation_verified']} | "
+        f"wall={payload['total_wall_seconds']:.2f}s"
+    )
+    print(f"Saved tuning artifact: {tuning_path}")
+    if pred_out is not None:
+        print(f"Saved predictions:     {pred_out}")
 
 
 if __name__ == "__main__":
     args = _parse_args()
     if args.milestone == "m0_v4":
+        if args.dry_run:
+            raise ValueError("--dry-run is only supported for m1_protocol and m2_feature_v2")
         preds, cb_metrics = run_catboost(device=args.device)
         print(
             f"\n[DS-08 CatBoost M0 Summary] rows={len(preds):,} | "
@@ -938,16 +1304,18 @@ if __name__ == "__main__":
         preds, m1_payload = run_catboost_m1_protocol(
             pred_path=m1_pred_out,
             device=args.device,
+            dry_run=args.dry_run,
         )
-        print(
-            f"\n[T021 CatBoost M1 Summary] rows={len(preds):,} | device={m1_payload['device']} | "
-            f"cv_mean_rmsle={m1_payload['cv_mean_rmsle']:.6f} ± {m1_payload['cv_std_rmsle']:.6f} | "
-            f"local_test_rmsle={m1_payload['local_test_rmsle']:.6f} | "
-            f"local_test_mae={m1_payload['local_test_mae']:.4f} | "
-            f"local_test_trees={m1_payload['refit_n_estimators']} | "
-            f"zero_truncation_verified={m1_payload['zero_truncation_verified']} | "
-            f"wall={m1_payload['total_wall_seconds']:.2f}s"
+        _print_v41_summary(
+            "T021 CatBoost M1", preds, m1_payload, DEFAULT_M1_TUNING_PATH, m1_pred_out
         )
-        print(f"Saved tuning artifact: {DEFAULT_M1_TUNING_PATH}")
-        if m1_pred_out is not None:
-            print(f"Saved M1 predictions:  {m1_pred_out}")
+    elif args.milestone == "m2_feature_v2":
+        m2_pred_out = DEFAULT_M2_PRED_PATH if args.save_predictions else None
+        preds, m2_payload = run_catboost_m2_feature_v2(
+            pred_path=m2_pred_out,
+            device=args.device,
+            dry_run=args.dry_run,
+        )
+        _print_v41_summary(
+            "T025 CatBoost M2", preds, m2_payload, DEFAULT_M2_TUNING_PATH, m2_pred_out
+        )
