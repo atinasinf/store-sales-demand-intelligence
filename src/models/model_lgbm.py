@@ -26,7 +26,7 @@ import inspect
 import json
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,7 @@ DEFAULT_METRICS_PATH = REPO_ROOT / "data" / "artifacts" / "metrics" / "lightgbm.
 DEFAULT_MODEL_PATH = REPO_ROOT / "data" / "artifacts" / "models" / "lightgbm_models.joblib"
 DEFAULT_TUNING_DIR = REPO_ROOT / "data" / "artifacts" / "tuning"
 DEFAULT_M1_PATH = DEFAULT_TUNING_DIR / "lightgbm_m1_protocol.json"
+DEFAULT_M2_PATH = DEFAULT_TUNING_DIR / "lightgbm_m2_feature_v2.json"
 
 BASE_CATEGORICAL_FEATURES: tuple[str, ...] = (
     "store_nbr",
@@ -465,15 +466,154 @@ def run_lgbm_ablation(
     return preds_df, metrics_payload
 
 
-# --- ML v4.1 (T020): Mốc 1 (`m1_protocol`, 5-fold Expanding CV + Refit, Feature v4) ---
+# --- ML v4.1 (T020 / T024): Mốc 1 (`m1_protocol`, v4) & Mốc 2 (`m2_feature_v2`, v2) ---
 _LGBM_RESERVED_KEYS: frozenset[str] = frozenset(
     {"n_estimators", "random_state", "n_jobs", "verbosity"}
 )
+_UnsupCache = dict[
+    tuple[pd.Timestamp, pd.Timestamp | None],
+    tuple[np.ndarray, np.ndarray],
+]
 
 
 def _default_lgbm_fit_params() -> dict[str, Any]:
     """Return clean default LightGBM hyperparameters without reserved tree/seed keys."""
     return {k: v for k, v in LGBM_PARAMS.items() if k not in _LGBM_RESERVED_KEYS}
+
+
+def _get_unsupervised_arrays(
+    df: pd.DataFrame,
+    cfg: dict[str, Any],
+    shared_base: pd.DataFrame,
+    *,
+    fit_end_date: pd.Timestamp,
+    score_end_date: pd.Timestamp | None,
+    feature_version: str,
+    n_estimators_if: int,
+    n_init_km: int,
+    unsup_cache: _UnsupCache | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute or reuse bit-identical (ml_cluster_id, anomaly_cnt_28d) arrays for one cutoff."""
+    cache_key = (
+        pd.Timestamp(fit_end_date),
+        pd.Timestamp(score_end_date) if score_end_date is not None else None,
+    )
+    if unsup_cache is not None and cache_key in unsup_cache:
+        return unsup_cache[cache_key]
+
+    full_df = build_full_features(
+        df=df,
+        fit_end_date=fit_end_date,
+        config=cfg,
+        feature_version=feature_version,
+        base_df=shared_base,
+        score_end_date=score_end_date,
+        n_estimators_if=n_estimators_if,
+        n_init_km=n_init_km,
+    )
+    ml_cluster_arr = full_df["ml_cluster_id"].to_numpy(dtype=np.int64, copy=True)
+    anom_arr = full_df["anomaly_cnt_28d"].to_numpy(dtype=np.float64, copy=True)
+    assert len(ml_cluster_arr) == len(shared_base) and len(anom_arr) == len(shared_base), (
+        "Unsupervised array length mismatch against shared_base!"
+    )
+    pair = (ml_cluster_arr, anom_arr)
+    if unsup_cache is not None:
+        unsup_cache[cache_key] = pair
+    return pair
+
+
+def _slice_with_optional_unsupervised(
+    shared_base: pd.DataFrame,
+    mask: np.ndarray | pd.Series,
+    unsup_arrays: tuple[np.ndarray, np.ndarray] | None,
+) -> pd.DataFrame:
+    """Slice shared_base by boolean mask and attach unsupervised columns when provided."""
+    mask_arr = np.asarray(mask, dtype=bool)
+    sliced = shared_base.loc[mask_arr].copy()
+    if unsup_arrays is not None:
+        ml_cluster_arr, anom_arr = unsup_arrays
+        sliced["ml_cluster_id"] = ml_cluster_arr[mask_arr]
+        sliced["anomaly_cnt_28d"] = anom_arr[mask_arr]
+    return sliced
+
+
+def _select_m2_winner(
+    unweighted_results: Mapping[str, dict[str, Any]],
+    weighted_results: Sequence[dict[str, Any]],
+    min_delta: float = 0.0005,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Select official Mốc 2 winner strictly by CV5 Mean RMSLE (never using local_test).
+
+    Rules (SS-TSF-2026-V4.1):
+      1. Unweighted winner (`w=1.0`): lowest `cv_mean_rmsle` (Occam's Razor: X_base_v2 wins ties).
+      2. Best weighted candidate (`use_time_decay=True`): lowest `cv_mean_rmsle`
+         (tie-break: X_base_v2 over X_full_v2, then larger `early_weight` closer to 1.0).
+      3. Keep `sample_weight` ONLY if `(unweighted_best - weighted_best) >= min_delta`.
+    """
+    if not unweighted_results:
+        raise ValueError("unweighted_results must not be empty")
+    if isinstance(min_delta, bool) or not np.isfinite(min_delta) or float(min_delta) < 0.0:
+        raise ValueError(f"min_delta must be finite and >= 0, got {min_delta!r}")
+
+    def _unweighted_rank(res: dict[str, Any]) -> tuple[float, int]:
+        is_full = 0 if res["feature_set_name"] == "X_base_v2" else 1
+        return (float(res["cv_mean_rmsle"]), is_full)
+
+    unweighted_best = min(unweighted_results.values(), key=_unweighted_rank)
+    unweighted_best_key = f"{unweighted_best['feature_set_name']}|w=1.0"
+
+    if not weighted_results:
+        summary = {
+            "decision": "not_tested",
+            "decision_reason": "No early_weight candidates provided; kept unweighted Feature v2.",
+            "min_delta_threshold": float(min_delta),
+            "unweighted_best_key": unweighted_best_key,
+            "unweighted_best_cv_rmsle": float(unweighted_best["cv_mean_rmsle"]),
+            "weighted_best_key": None,
+            "weighted_best_cv_rmsle": None,
+            "delta_cv_mean_rmsle": 0.0,
+        }
+        return unweighted_best, summary
+
+    def _weighted_rank(res: dict[str, Any]) -> tuple[float, int, float]:
+        is_full = 0 if res["feature_set_name"] == "X_base_v2" else 1
+        return (float(res["cv_mean_rmsle"]), is_full, -float(res["early_weight"]))
+
+    weighted_best = min(weighted_results, key=_weighted_rank)
+    weighted_best_key = (
+        f"{weighted_best['feature_set_name']}|w={float(weighted_best['early_weight']):g}"
+    )
+    delta_cv = round(
+        float(unweighted_best["cv_mean_rmsle"]) - float(weighted_best["cv_mean_rmsle"]),
+        6,
+    )
+    if delta_cv >= float(min_delta):
+        winner = weighted_best
+        decision = "kept"
+        reason = (
+            f"{weighted_best_key} reduced CV5 Mean RMSLE by {delta_cv:.6f} "
+            f"(>= min_delta {float(min_delta):.4f}) vs {unweighted_best_key}."
+        )
+    else:
+        winner = unweighted_best
+        decision = "rejected"
+        reason = (
+            f"Best weighted candidate {weighted_best_key} changed CV5 Mean RMSLE by "
+            f"{delta_cv:+.6f} (< min_delta {float(min_delta):.4f}) vs {unweighted_best_key}; "
+            f"keeping unweighted Feature v2 by Occam's Razor."
+        )
+
+    summary = {
+        "decision": decision,
+        "decision_reason": reason,
+        "min_delta_threshold": float(min_delta),
+        "unweighted_best_key": unweighted_best_key,
+        "unweighted_best_cv_rmsle": float(unweighted_best["cv_mean_rmsle"]),
+        "weighted_best_key": weighted_best_key,
+        "weighted_best_cv_rmsle": float(weighted_best["cv_mean_rmsle"]),
+        "delta_cv_mean_rmsle": delta_cv,
+    }
+    return winner, summary
 
 
 def _run_v41_fixed_params_variant(
@@ -489,6 +629,8 @@ def _run_v41_fixed_params_variant(
     filter_pre_opening: bool = False,
     use_time_decay: bool = False,
     early_weight: float = 0.4,
+    milestone_label: str = "m1_protocol",
+    unsup_cache: _UnsupCache | None = None,
 ) -> dict[str, Any]:
     """Run 5-fold v4.1 protocol (ES on inner_val 32d + exact per-fold Refit + local_test Refit)."""
     from src.models.tuning_utils import (
@@ -529,6 +671,8 @@ def _run_v41_fixed_params_variant(
 
     dates_arr = pd.to_datetime(shared_base["date"]).dt.normalize()
     expected_eval_rows = horizon * 54 * 33
+    effective_weight = float(early_weight) if use_time_decay else 1.0
+    weight_tag = f"w={effective_weight:g}"
 
     best_iters_by_fold: dict[str, int] = {}
     zero_trunc_by_fold: dict[str, bool] = {}
@@ -548,24 +692,24 @@ def _run_v41_fixed_params_variant(
 
         # Phase 1: Fit ES model strictly on inner_train -> inner_val (32d).
         # Unsupervised features (K-Means / IF) fit strictly on date <= inner_train_end.
+        es_unsup: tuple[np.ndarray, np.ndarray] | None = None
         if variant_key == "x_full":
-            es_frame = build_full_features(
+            es_unsup = _get_unsupervised_arrays(
                 df=df,
+                cfg=cfg,
+                shared_base=shared_base,
                 fit_end_date=ite,
-                config=cfg,
-                feature_version=feature_version,
-                base_df=shared_base,
                 score_end_date=ive,
+                feature_version=feature_version,
                 n_estimators_if=n_estimators_if,
                 n_init_km=n_init_km,
+                unsup_cache=unsup_cache,
             )
-        else:
-            es_frame = shared_base
 
         itr_mask = (dates_arr <= ite) & (~is_missing_arr)
         iva_mask = (dates_arr >= ivs) & (dates_arr <= ive) & (~is_missing_arr)
-        itr_df = es_frame.loc[itr_mask].copy()
-        iva_df = es_frame.loc[iva_mask].copy()
+        itr_df = _slice_with_optional_unsupervised(shared_base, itr_mask, es_unsup)
+        iva_df = _slice_with_optional_unsupervised(shared_base, iva_mask, es_unsup)
 
         sw_itr: np.ndarray | None = None
         if filter_pre_opening or use_time_decay:
@@ -577,6 +721,10 @@ def _run_v41_fixed_params_variant(
             )
             itr_df = itr_df.loc[keep_itr]
             sw_itr = w_itr[keep_itr.to_numpy(dtype=bool)] if use_time_decay else None
+            if filter_pre_opening:
+                assert itr_df["store_nbr"].nunique() == 54, (
+                    f"Pre-opening filter dropped a store in '{fname}' inner_train!"
+                )
 
         x_itr, (x_iva,), _ = _encode_categoricals(
             itr_df[feat_cols], (iva_df[feat_cols],), cat_cols=cat_cols
@@ -606,23 +754,24 @@ def _run_v41_fixed_params_variant(
         zero_trunc_by_fold[fname] = bool(zero_trunc_ok)
 
         # Phase 2: Refit 100% Train (<= inner_val_end) with THIS fold's own best_iter -> score outer_val.
+        rf_unsup: tuple[np.ndarray, np.ndarray] | None = None
         if variant_key == "x_full":
-            rf_frame = build_full_features(
+            rf_unsup = _get_unsupervised_arrays(
                 df=df,
+                cfg=cfg,
+                shared_base=shared_base,
                 fit_end_date=ive,
-                config=cfg,
+                score_end_date=None,
                 feature_version=feature_version,
-                base_df=shared_base,
                 n_estimators_if=n_estimators_if,
                 n_init_km=n_init_km,
+                unsup_cache=unsup_cache,
             )
-        else:
-            rf_frame = shared_base
 
         tr_mask = (dates_arr <= ive) & (~is_missing_arr)
         ov_mask = (dates_arr >= ovs) & (dates_arr <= ove)
-        tr_df = rf_frame.loc[tr_mask].copy()
-        ov_df = rf_frame.loc[ov_mask].copy()
+        tr_df = _slice_with_optional_unsupervised(shared_base, tr_mask, rf_unsup)
+        ov_df = _slice_with_optional_unsupervised(shared_base, ov_mask, rf_unsup)
         assert len(ov_df) == expected_eval_rows, (
             f"Expected {expected_eval_rows} outer_val rows in '{fname}', got {len(ov_df)}"
         )
@@ -640,6 +789,10 @@ def _run_v41_fixed_params_variant(
             )
             tr_df = tr_df.loc[keep_tr]
             sw_tr = w_tr[keep_tr.to_numpy(dtype=bool)] if use_time_decay else None
+            if filter_pre_opening:
+                assert tr_df["store_nbr"].nunique() == 54, (
+                    f"Pre-opening filter dropped a store in '{fname}' refit_train!"
+                )
 
         x_tr, (x_ov,), _ = _encode_categoricals(
             tr_df[feat_cols], (ov_df[feat_cols],), cat_cols=cat_cols
@@ -683,7 +836,7 @@ def _run_v41_fixed_params_variant(
             "n_outer_val_rows": int(len(ov_df)),
         }
         print(
-            f"  [m1_protocol | {variant_label} | {fname}] "
+            f"  [{milestone_label} | {variant_label} | {weight_tag} | {fname}] "
             f"RMSLE={fold_rmsle:.4f} | MAE={fold_mae:.2f} | "
             f"best_iter={best_iter}/{tree_budget} (zero_trunc={zero_trunc_ok}) | "
             f"es={es_sec:.1f}s | refit={rf_sec:.1f}s",
@@ -696,23 +849,24 @@ def _run_v41_fixed_params_variant(
     lt_start = pd.Timestamp(lt_split["test_start"])
     lt_end = pd.Timestamp(lt_split["test_end"])
 
+    lt_unsup: tuple[np.ndarray, np.ndarray] | None = None
     if variant_key == "x_full":
-        lt_frame = build_full_features(
+        lt_unsup = _get_unsupervised_arrays(
             df=df,
+            cfg=cfg,
+            shared_base=shared_base,
             fit_end_date=lt_train_end,
-            config=cfg,
+            score_end_date=None,
             feature_version=feature_version,
-            base_df=shared_base,
             n_estimators_if=n_estimators_if,
             n_init_km=n_init_km,
+            unsup_cache=unsup_cache,
         )
-    else:
-        lt_frame = shared_base
 
     lt_tr_mask = (dates_arr <= lt_train_end) & (~is_missing_arr)
     lt_ev_mask = (dates_arr >= lt_start) & (dates_arr <= lt_end)
-    lt_tr_df = lt_frame.loc[lt_tr_mask].copy()
-    lt_ev_df = lt_frame.loc[lt_ev_mask].copy()
+    lt_tr_df = _slice_with_optional_unsupervised(shared_base, lt_tr_mask, lt_unsup)
+    lt_ev_df = _slice_with_optional_unsupervised(shared_base, lt_ev_mask, lt_unsup)
     assert len(lt_ev_df) == expected_eval_rows, (
         f"Expected {expected_eval_rows} local_test rows, got {len(lt_ev_df)}"
     )
@@ -730,6 +884,10 @@ def _run_v41_fixed_params_variant(
         )
         lt_tr_df = lt_tr_df.loc[keep_lt]
         sw_lt = w_lt[keep_lt.to_numpy(dtype=bool)] if use_time_decay else None
+        if filter_pre_opening:
+            assert lt_tr_df["store_nbr"].nunique() == 54, (
+                "Pre-opening filter dropped a store in local_test train!"
+            )
 
     x_lt_tr, (x_lt_ev,), _ = _encode_categoricals(
         lt_tr_df[feat_cols], (lt_ev_df[feat_cols],), cat_cols=cat_cols
@@ -766,13 +924,14 @@ def _run_v41_fixed_params_variant(
     all_zero_trunc = bool(all(zero_trunc_by_fold.values()))
 
     print(
-        f"  [m1_protocol | {variant_label} | local_test] "
+        f"  [{milestone_label} | {variant_label} | {weight_tag} | local_test] "
         f"RMSLE={lt_rmsle:.4f} | MAE={lt_mae:.2f} | "
         f"refit_trees={lt_refit_trees} (from {list(refit_folds)}) | fit={lt_sec:.1f}s",
         flush=True,
     )
     print(
-        f"  --> {variant_label} Summary: CV5={cv_mean_rmsle:.6f} ± {cv_std_rmsle:.6f} | "
+        f"  --> {variant_label} ({weight_tag}) Summary: "
+        f"CV5={cv_mean_rmsle:.6f} ± {cv_std_rmsle:.6f} | "
         f"Val(f1,f2)={val_2fold_mean_rmsle:.6f} | Test={lt_rmsle:.6f} (MAE={lt_mae:.2f}) | "
         f"zero_trunc={all_zero_trunc}",
         flush=True,
@@ -782,6 +941,9 @@ def _run_v41_fixed_params_variant(
         "feature_set_name": variant_label,
         "feature_version": feature_version,
         "n_features": len(feat_cols),
+        "filter_pre_opening": bool(filter_pre_opening),
+        "use_time_decay": bool(use_time_decay),
+        "early_weight": effective_weight,
         "best_iterations_per_fold": best_iters_by_fold,
         "refit_n_estimators": int(lt_refit_trees),
         "refit_local_test_folds": list(refit_folds),
@@ -923,29 +1085,274 @@ def run_lgbm_m1_protocol(
     return payload
 
 
+def run_lgbm_m2_feature_v2(
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    dataset_path: str | Path = DEFAULT_DATASET_PATH,
+    output_path: str | Path = DEFAULT_M2_PATH,
+    variants: Sequence[str] = ("x_base", "x_full"),
+    early_weights: Sequence[float] | None = None,
+    weight_scope: str = "all",
+) -> dict[str, Any]:
+    """Run T024 Mốc 2 (`m2_feature_v2`, default params, Feature v2 + sample_weight ablation).
+
+    Evaluates `Feature v2` (`filter_pre_opening=True` on Train only) with and without
+    time-decay `sample_weight` downweighting `2013-01-01..2014-03-31`, saving
+    `data/artifacts/tuning/lightgbm_m2_feature_v2.json` without touching Mốc 0 or Mốc 1.
+    """
+    if weight_scope not in ("all", "best"):
+        raise ValueError(f"weight_scope must be 'all' or 'best', got {weight_scope!r}")
+
+    t0 = time.perf_counter()
+    cfg = load_config(config_path)
+    cv_cfg = cfg["v41"]["cv"]
+    v2_cfg = cfg["v41"]["features_v2"]
+    pre_cfg = v2_cfg["pre_opening_filter"]
+    td_cfg = v2_cfg["time_decay_weight"]
+    tuning_cfg = cfg["v41"]["tuning"]
+
+    assert pre_cfg["train_only"] is True and pre_cfg["keep_zero_positive_stores"] is True, (
+        "Mốc 2 requires train_only=True and keep_zero_positive_stores=True in config.yaml!"
+    )
+    assert str(td_cfg["early_start"]) == "2013-01-01" and str(td_cfg["early_end"]) == "2014-03-31", (
+        "time_decay_weight window in config.yaml must match features_base.py (2013-01-01..2014-03-31)!"
+    )
+
+    seed = int(tuning_cfg["seed"])
+    min_delta = float(tuning_cfg["plateau_min_delta"])
+    fit_params = _default_lgbm_fit_params()
+
+    variant_list = tuple(dict.fromkeys(variants))
+    if not variant_list or any(v not in ("x_base", "x_full") for v in variant_list):
+        raise ValueError(f"variants must contain only 'x_base' / 'x_full', got {variants!r}")
+
+    raw_weights = (
+        [float(w) for w in td_cfg["early_weight_candidates"]]
+        if early_weights is None
+        else [float(w) for w in early_weights]
+    )
+    early_weight_list = tuple(dict.fromkeys(raw_weights))
+    for w in early_weight_list:
+        if not np.isfinite(w) or not (0.0 < w < 1.0):
+            raise ValueError(f"Each early_weight must be strictly in (0, 1), got {w!r}")
+
+    df = pd.read_parquet(dataset_path)
+    shared_base = build_base_features(df, cfg, feature_version="v2")
+    df_sorted = df.sort_values(["store_nbr", "family", "date"]).reset_index(drop=True)
+    assert (df_sorted["store_nbr"].to_numpy() == shared_base["store_nbr"].to_numpy()).all()
+    assert (df_sorted["family"].to_numpy() == shared_base["family"].to_numpy()).all()
+    assert (
+        pd.to_datetime(df_sorted["date"]).to_numpy()
+        == pd.to_datetime(shared_base["date"]).to_numpy()
+    ).all()
+    is_missing_arr = df_sorted["is_missing_day"].fillna(False).to_numpy(dtype=bool)
+
+    print(
+        f"T024 LightGBM Mốc 2 (`m2_feature_v2`) | feature_version=v2 | seed={seed} | "
+        f"variants={list(variant_list)} | early_weights={list(early_weight_list)} | "
+        f"weight_scope={weight_scope} | filter_pre_opening=True | "
+        f"init_trees={cv_cfg['init_trees']} | cap={cv_cfg['max_trees_cap']} | "
+        f"ES={cv_cfg['early_stopping_rounds']} | inner_val={cv_cfg['inner_val_days']}d",
+        flush=True,
+    )
+
+    unsup_cache: _UnsupCache = {}
+    unweighted_results: dict[str, dict[str, Any]] = {}
+    matrix: dict[str, dict[str, dict[str, Any]]] = {}
+
+    # Stage 1: Unweighted Feature v2 runs (w = 1.0, filter_pre_opening = True).
+    for v_key in variant_list:
+        res = _run_v41_fixed_params_variant(
+            df=df,
+            cfg=cfg,
+            shared_base=shared_base,
+            is_missing_arr=is_missing_arr,
+            feature_version="v2",
+            variant_key=v_key,
+            fit_params=fit_params,
+            seed=seed,
+            filter_pre_opening=True,
+            use_time_decay=False,
+            early_weight=1.0,
+            milestone_label="m2_feature_v2",
+            unsup_cache=unsup_cache,
+        )
+        v_label = res["feature_set_name"]
+        unweighted_results[v_label] = res
+        matrix.setdefault(v_label, {})["w_1.0"] = res
+
+    # Stage 2: Time-decay sample_weight ablation (2013-01-01..2014-03-31).
+    weighted_results: list[dict[str, Any]] = []
+    if early_weight_list:
+        if weight_scope == "all":
+            weight_variant_keys = list(variant_list)
+        else:
+            unweighted_best, _ = _select_m2_winner(unweighted_results, (), min_delta=min_delta)
+            best_v_key = "x_base" if unweighted_best["feature_set_name"] == "X_base_v2" else "x_full"
+            weight_variant_keys = [best_v_key]
+
+        for v_key in weight_variant_keys:
+            for ew in early_weight_list:
+                res = _run_v41_fixed_params_variant(
+                    df=df,
+                    cfg=cfg,
+                    shared_base=shared_base,
+                    is_missing_arr=is_missing_arr,
+                    feature_version="v2",
+                    variant_key=v_key,
+                    fit_params=fit_params,
+                    seed=seed,
+                    filter_pre_opening=True,
+                    use_time_decay=True,
+                    early_weight=ew,
+                    milestone_label="m2_feature_v2",
+                    unsup_cache=unsup_cache,
+                )
+                v_label = res["feature_set_name"]
+                weighted_results.append(res)
+                matrix.setdefault(v_label, {})[f"w_{ew:g}"] = res
+
+    winner, sw_decision = _select_m2_winner(
+        unweighted_results,
+        weighted_results,
+        min_delta=min_delta,
+    )
+    all_runs = [*unweighted_results.values(), *weighted_results]
+    all_zero_trunc = bool(all(r["zero_truncation_verified"] for r in all_runs))
+    total_wall = round(time.perf_counter() - t0, 2)
+
+    payload: dict[str, Any] = {
+        "model_name": "lightgbm",
+        "milestone": "m2_feature_v2",
+        "feature_version": "v2",
+        "selected_feature_set": winner["feature_set_name"],
+        "selected_use_time_decay": bool(winner["use_time_decay"]),
+        "selected_early_weight": float(winner["early_weight"]),
+        "seed": seed,
+        "best_params": fit_params,
+        "best_iterations_per_fold": winner["best_iterations_per_fold"],
+        "refit_n_estimators": winner["refit_n_estimators"],
+        "refit_local_test_folds": winner["refit_local_test_folds"],
+        "cv_mean_rmsle": winner["cv_mean_rmsle"],
+        "cv_std_rmsle": winner["cv_std_rmsle"],
+        "cv_mean_mae": winner["cv_mean_mae"],
+        "val_2fold_mean_rmsle": winner["val_2fold_mean_rmsle"],
+        "local_test_rmsle": winner["local_test_rmsle"],
+        "local_test_mae": winner["local_test_mae"],
+        "param_importances": {},
+        "zero_truncation_verified": all_zero_trunc,
+        "per_fold_metrics": winner["per_fold_metrics"],
+        "variant_comparison": unweighted_results,
+        "sample_weight_ablation": {
+            "early_start": str(td_cfg["early_start"]),
+            "early_end": str(td_cfg["early_end"]),
+            "early_weight_candidates": list(early_weight_list),
+            "weight_scope": weight_scope,
+            "n_configs_evaluated": len(all_runs),
+            **sw_decision,
+            "matrix": matrix,
+        },
+        "protocol": {
+            "inner_val_days": int(cv_cfg["inner_val_days"]),
+            "horizon_days": int(cv_cfg["horizon_days"]),
+            "early_stopping_rounds": int(cv_cfg["early_stopping_rounds"]),
+            "init_trees": int(cv_cfg["init_trees"]),
+            "max_trees_cap": int(cv_cfg["max_trees_cap"]),
+            "n_estimators_if": int(cfg["v41"]["unsupervised_v41"]["isolation_forest"]["n_estimators"]),
+            "n_init_km": int(cfg["v41"]["unsupervised_v41"]["kmeans"]["n_init"]),
+            "filter_pre_opening": True,
+            "use_time_decay": bool(winner["use_time_decay"]),
+            "early_weight": float(winner["early_weight"]),
+            "early_start": str(td_cfg["early_start"]),
+            "early_end": str(td_cfg["early_end"]),
+        },
+        "total_wall_seconds": total_wall,
+    }
+
+    if not payload["zero_truncation_verified"]:
+        raise RuntimeError(
+            "Refusing to write official Mốc 2 artifact: zero_truncation_verified is False "
+            "(at least one fold reached max_trees_cap without early stopping)."
+        )
+
+    from src.models.tuning_utils import save_tuning_artifact
+
+    save_tuning_artifact(output_path, payload)
+
+    print("\n| Feature Set | Weight | CV5 RMSLE ± std | Val(f1,f2) | Local Test RMSLE | Local Test MAE | Refit Trees | ZeroTrunc |")
+    print("|---|---|---|---|---|---|---|---|")
+    for v_label, w_map in matrix.items():
+        for w_key, r in w_map.items():
+            print(
+                f"| {v_label} | {w_key} | "
+                f"{r['cv_mean_rmsle']:.6f} ± {r['cv_std_rmsle']:.6f} | "
+                f"{r['val_2fold_mean_rmsle']:.6f} | "
+                f"{r['local_test_rmsle']:.6f} | {r['local_test_mae']:.2f} | "
+                f"{r['refit_n_estimators']} | {r['zero_truncation_verified']} |"
+            )
+
+    print(
+        f"\n[T024 Summary | m2_feature_v2] selected={payload['selected_feature_set']} "
+        f"(use_time_decay={payload['selected_use_time_decay']}, w={payload['selected_early_weight']:g}) | "
+        f"CV5={payload['cv_mean_rmsle']:.6f} ± {payload['cv_std_rmsle']:.6f} | "
+        f"Val(f1,f2)={payload['val_2fold_mean_rmsle']:.6f} | "
+        f"Test={payload['local_test_rmsle']:.6f} (MAE={payload['local_test_mae']:.2f}) | "
+        f"refit_trees={payload['refit_n_estimators']} | "
+        f"sample_weight={sw_decision['decision']} (delta={sw_decision['delta_cv_mean_rmsle']:+.6f}) | "
+        f"zero_trunc={payload['zero_truncation_verified']} | wall={total_wall:.1f}s"
+    )
+    print(f"Saved Mốc 2 artifact: {output_path}")
+    return payload
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="DS-07 LightGBM Forecast (v4 M0 / v4.1 M1)")
+    parser = argparse.ArgumentParser(description="DS-07 LightGBM Forecast (v4 M0 / v4.1 M1 / M2)")
     parser.add_argument(
         "--mode",
-        choices=("v4", "m1_protocol"),
+        choices=("v4", "m1_protocol", "m2_feature_v2"),
         default="v4",
-        help="Run legacy v4 Mốc 0 ablation ('v4') or T020 Mốc 1 5-fold protocol ('m1_protocol').",
+        help=(
+            "Run legacy v4 Mốc 0 ablation ('v4'), T020 Mốc 1 5-fold protocol ('m1_protocol'), "
+            "or T024 Mốc 2 Feature v2 + sample_weight ablation ('m2_feature_v2')."
+        ),
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=DEFAULT_M1_PATH,
-        help="Output JSON path for --mode m1_protocol.",
+        default=None,
+        help="Output JSON path (defaults to lightgbm_m1_protocol.json or lightgbm_m2_feature_v2.json).",
     )
     parser.add_argument(
         "--variants",
         nargs="+",
         choices=("x_base", "x_full"),
         default=["x_base", "x_full"],
-        help="Feature variants to run in --mode m1_protocol.",
+        help="Feature variants to run in v4.1 milestone modes.",
+    )
+    parser.add_argument(
+        "--early-weights",
+        nargs="*",
+        type=float,
+        default=None,
+        help="Early-period sample_weight candidates for --mode m2_feature_v2 (default from config.yaml).",
+    )
+    parser.add_argument(
+        "--weight-scope",
+        choices=("all", "best"),
+        default="all",
+        help="Apply early_weights to 'all' variants (2x4 exhaustive) or 'best' unweighted variant.",
     )
     args = parser.parse_args()
     if args.mode == "v4":
         run_lgbm_ablation()
+    elif args.mode == "m1_protocol":
+        run_lgbm_m1_protocol(
+            output_path=args.output or DEFAULT_M1_PATH,
+            variants=args.variants,
+        )
     else:
-        run_lgbm_m1_protocol(output_path=args.output, variants=args.variants)
+        run_lgbm_m2_feature_v2(
+            output_path=args.output or DEFAULT_M2_PATH,
+            variants=args.variants,
+            early_weights=args.early_weights,
+            weight_scope=args.weight_scope,
+        )
