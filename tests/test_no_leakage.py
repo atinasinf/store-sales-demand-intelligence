@@ -918,7 +918,8 @@ def test_model_lgbm_keeps_lazy_tuning_utils_import() -> None:
             "import sys, src.models.model_lgbm as m; "
             "assert 'optuna' not in sys.modules, 'optuna imported eagerly!'; "
             "assert 'src.models.tuning_utils' not in sys.modules, 'tuning_utils imported eagerly!'; "
-            "assert hasattr(m, 'run_lgbm_m2_feature_v2')"
+            "assert hasattr(m, 'run_lgbm_m2_feature_v2'); "
+            "assert hasattr(m, 'run_lgbm_m3_tuned')"
         ),
     ]
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
@@ -1057,5 +1058,329 @@ def test_m2_unsup_cache_matches_build_full_features_bit_for_bit(
             check_exact=True,
             obj=f"cached vs direct {label} X_full_v2",
         )
+
+
+# --- Part 4 (ML v4.1 / T029): LightGBM Mốc 3 Helpers, Dual Rule 2C, Paired Gate 3B & IF Isolation ---
+
+
+def test_m3_if_params_loader_reads_t026_json_and_falls_back(tmp_path: Path) -> None:
+    """Verify M3 IF loader reads T026 JSON (0.03/256/500), falls back to config (0.01), and keeps config locked."""
+    import json
+    import src.models.model_lgbm as model_lgbm
+
+    cfg = load_config(CONFIG_PATH)
+    assert float(cfg["unsupervised"]["isolation_forest"]["contamination"]) == pytest.approx(0.01)
+
+    # 1. Valid T026 artifact JSON
+    t026_file = tmp_path / "isolation_forest_best_params.json"
+    t026_file.write_text(
+        json.dumps(
+            {
+                "model_name": "isolation_forest",
+                "milestone": "m3_tuned",
+                "best_params": {"contamination": 0.03, "max_samples": 256, "n_estimators": 500},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = model_lgbm._resolve_m3_if_params(cfg, if_tuning_path=t026_file)
+    assert loaded["contamination"] == pytest.approx(0.03)
+    assert loaded["max_samples"] == 256
+    assert loaded["n_estimators"] == 500
+    assert loaded["from_t026_artifact"] is True
+
+    # 2. Missing file falls back cleanly to locked config.yaml defaults (0.01 / 256 / 500)
+    fallback = model_lgbm._resolve_m3_if_params(cfg, if_tuning_path=tmp_path / "missing.json")
+    assert fallback["contamination"] == pytest.approx(0.01)
+    assert fallback["max_samples"] == 256
+    assert fallback["n_estimators"] == 500
+    assert fallback["from_t026_artifact"] is False
+
+    # 3. Invalid contamination rejected loudly
+    bad_file = tmp_path / "bad_if.json"
+    bad_file.write_text(
+        json.dumps({"best_params": {"contamination": 0.8, "max_samples": 256, "n_estimators": 500}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="contamination"):
+        model_lgbm._resolve_m3_if_params(cfg, if_tuning_path=bad_file)
+
+    # 4. If real T026 JSON is staged locally, confirm exact 0.03 / 256 / 500 resolution
+    if model_lgbm.DEFAULT_IF_TUNING_PATH.is_file():
+        real_loaded = model_lgbm._resolve_m3_if_params(cfg)
+        assert real_loaded["contamination"] == pytest.approx(0.03)
+        assert real_loaded["max_samples"] == 256
+        assert real_loaded["n_estimators"] == 500
+        assert real_loaded["from_t026_artifact"] is True
+
+
+def test_m3_unsup_cache_isolates_if_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify M3 unsupervised cache separates IF contamination=0.01 vs 0.03 on the same cutoff."""
+    import src.models.model_lgbm as model_lgbm
+
+    cfg = load_config(CONFIG_PATH)
+    fold = {f["fold_name"]: f for f in get_cv_folds_v41(cfg)}["cv_season"]
+    ite = pd.Timestamp(fold["inner_train_end"])
+    ive = pd.Timestamp(fold["inner_val_end"])
+
+    sample_families = ("GROCERY I", "PRODUCE", "BOOKS")
+    df_sub = pd.read_parquet(
+        PARQUET_PATH, filters=[("family", "in", sample_families)]
+    ).sort_values(["store_nbr", "family", "date"], ignore_index=True)
+    shared_base = build_base_features(df_sub, cfg, feature_version="v2")
+
+    recorded_contams: list[float | None] = []
+    orig_build_full = model_lgbm.build_full_features
+
+    def _spy_build_full(*args, **kwargs):
+        recorded_contams.append(kwargs.get("contamination"))
+        return orig_build_full(*args, **kwargs)
+
+    monkeypatch.setattr(model_lgbm, "build_full_features", _spy_build_full)
+
+    cache: dict[tuple[object, ...], tuple[np.ndarray, np.ndarray]] = {}
+    p_m2_a = model_lgbm._get_unsupervised_arrays(
+        df=df_sub,
+        cfg=cfg,
+        shared_base=shared_base,
+        fit_end_date=ite,
+        score_end_date=ive,
+        feature_version="v2",
+        n_estimators_if=20,
+        n_init_km=10,
+        contamination_if=None,
+        max_samples_if=256,
+        unsup_cache=cache,
+    )
+    p_m2_b = model_lgbm._get_unsupervised_arrays(
+        df=df_sub,
+        cfg=cfg,
+        shared_base=shared_base,
+        fit_end_date=ite,
+        score_end_date=ive,
+        feature_version="v2",
+        n_estimators_if=20,
+        n_init_km=10,
+        contamination_if=0.01,
+        max_samples_if=256,
+        unsup_cache=cache,
+    )
+    p_m3 = model_lgbm._get_unsupervised_arrays(
+        df=df_sub,
+        cfg=cfg,
+        shared_base=shared_base,
+        fit_end_date=ite,
+        score_end_date=ive,
+        feature_version="v2",
+        n_estimators_if=20,
+        n_init_km=10,
+        contamination_if=0.03,
+        max_samples_if=256,
+        unsup_cache=cache,
+    )
+
+    assert len(recorded_contams) == 2, f"Expected 2 calls (0.01 reused, 0.03 separate), got {recorded_contams}"
+    assert recorded_contams[1] == pytest.approx(0.03)
+    assert np.array_equal(p_m2_a[0], p_m2_b[0]) and np.array_equal(p_m2_a[1], p_m2_b[1])
+    assert not np.array_equal(p_m2_a[1], p_m3[1]), "Expected contamination=0.03 to yield distinct anomaly_cnt_28d"
+
+
+def test_m3_optuna_search_space_bounds_and_enqueue_params() -> None:
+    """Verify T029 Optuna search space matches SS-TSF-2026-V4.1 bounds and avoids reserved keys."""
+    optuna = pytest.importorskip("optuna")
+    import src.models.model_lgbm as model_lgbm
+    from src.models.tuning_utils import _LGBM_RESERVED_KEYS
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=42, multivariate=True),
+    )
+    study.enqueue_trial(model_lgbm._default_m2_enqueue_params())
+    study.enqueue_trial(model_lgbm._dry_run_alt_enqueue_params())
+
+    sampled: list[dict[str, object]] = []
+
+    def _obj(trial):
+        p = model_lgbm._suggest_lgbm_m3_params(trial)
+        sampled.append(p)
+        return 0.4
+
+    study.optimize(_obj, n_trials=5)
+    assert len(sampled) == 5
+    for p in sampled:
+        assert p["objective"] == "regression"
+        assert p["subsample_freq"] == 1
+        assert _LGBM_RESERVED_KEYS.isdisjoint(p.keys())
+        assert 0.015 <= float(p["learning_rate"]) <= 0.08
+        assert 31 <= int(p["num_leaves"]) <= 255
+        assert int(p["max_depth"]) in (-1, 6, 8, 10, 12)
+        assert 20 <= int(p["min_child_samples"]) <= 300
+        assert 0.65 <= float(p["subsample"]) <= 1.0
+        assert 0.55 <= float(p["colsample_bytree"]) <= 1.0
+        assert 1e-3 <= float(p["reg_alpha"]) <= 20.0
+        assert 1e-3 <= float(p["reg_lambda"]) <= 50.0
+        assert 0.0 <= float(p["min_split_gain"]) <= 0.2
+        assert 5.0 <= float(p["cat_smooth"]) <= 100.0
+
+
+def test_m3_dual_occam_2c_and_paired_3b_selection() -> None:
+    """Verify Decision 2C Dual Occam's Razor rule and Decision 3B paired 3-seed gate."""
+    import src.models.model_lgbm as model_lgbm
+
+    # --- Decision 2C: X_full_v2 wins ONLY IF (base_mean - full_mean) >= max(0.0005, max(base_std, full_std)) ---
+    # Case A: beats max_std (0.0) but fails min_delta (0.0004 < 0.0005) -> X_base_v2
+    res_a = model_lgbm._select_m3_feature_set(
+        {42: 0.3970, 100: 0.3970, 2026: 0.3970},
+        {42: 0.3966, 100: 0.3966, 2026: 0.3966},
+        min_delta=0.0005,
+    )
+    assert res_a["selected_feature_set"] == "X_base_v2"
+    assert res_a["beats_min_delta"] is False
+    assert res_a["beats_max_std"] is True
+    assert res_a["effective_threshold"] == pytest.approx(0.0005)
+
+    # Case B: beats min_delta (0.0010 >= 0.0005) but fails max_std (~0.002449) -> X_base_v2
+    res_b = model_lgbm._select_m3_feature_set(
+        {42: 0.3950, 100: 0.3980, 2026: 0.4010},
+        {42: 0.3970, 100: 0.3970, 2026: 0.3970},
+        min_delta=0.0005,
+    )
+    assert res_b["selected_feature_set"] == "X_base_v2"
+    assert res_b["beats_min_delta"] is True
+    assert res_b["beats_max_std"] is False
+    assert res_b["effective_threshold"] == pytest.approx(res_b["max_std"])
+
+    # Case C: exact IEEE-754 boundary (0.3970 - 0.3965 == 0.0005, std=0.0) -> X_full_v2
+    res_c = model_lgbm._select_m3_feature_set(
+        {42: 0.3970, 100: 0.3970, 2026: 0.3970},
+        {42: 0.3965, 100: 0.3965, 2026: 0.3965},
+        min_delta=0.0005,
+    )
+    assert res_c["selected_feature_set"] == "X_full_v2"
+    assert res_c["beats_min_delta"] is True
+    assert res_c["beats_max_std"] is True
+
+    # Case D: beats both min_delta and max_std > 0.0005 -> X_full_v2
+    res_d = model_lgbm._select_m3_feature_set(
+        {42: 0.3970, 100: 0.3980, 2026: 0.3990},
+        {42: 0.3960, 100: 0.3965, 2026: 0.3970},
+        min_delta=0.0005,
+    )
+    assert res_d["selected_feature_set"] == "X_full_v2"
+    assert res_d["delta_cv5_rmsle"] == pytest.approx(0.0015)
+
+    # Case E: X_full_v2 worse than X_base_v2 -> X_base_v2
+    res_e = model_lgbm._select_m3_feature_set(
+        {42: 0.3950, 100: 0.3952, 2026: 0.3954},
+        {42: 0.3960, 100: 0.3962, 2026: 0.3964},
+        min_delta=0.0005,
+    )
+    assert res_e["selected_feature_set"] == "X_base_v2"
+    assert res_e["delta_cv5_rmsle"] < 0.0
+
+    # --- Decision 3B: Paired 3-seed Tuned vs M2 Default ---
+    tuned_p = {"learning_rate": 0.03, "num_leaves": 95}
+    default_p = {"learning_rate": 0.05, "num_leaves": 63}
+
+    hp_win = model_lgbm._select_m3_hyperparams(
+        tuned_cv_by_seed={42: 0.3940, 100: 0.3945, 2026: 0.3950},
+        default_cv_by_seed={42: 0.3972, 100: 0.3975, 2026: 0.3978},
+        tuned_params=tuned_p,
+        default_params=default_p,
+    )
+    assert hp_win["decision"] == "kept_tuned"
+    assert hp_win["selected_params"] == tuned_p
+    assert hp_win["n_seeds_improved"] == 3
+
+    hp_tie = model_lgbm._select_m3_hyperparams(
+        tuned_cv_by_seed={42: 0.3972, 100: 0.3975, 2026: 0.3978},
+        default_cv_by_seed={42: 0.3972, 100: 0.3975, 2026: 0.3978},
+        tuned_params=tuned_p,
+        default_params=default_p,
+    )
+    assert hp_tie["decision"] == "fallback_default_m2"
+    assert hp_tie["selected_params"] == default_p
+
+    hp_lose = model_lgbm._select_m3_hyperparams(
+        tuned_cv_by_seed={42: 0.3980, 100: 0.3981, 2026: 0.3982},
+        default_cv_by_seed={42: 0.3972, 100: 0.3975, 2026: 0.3978},
+        tuned_params=tuned_p,
+        default_params=default_p,
+    )
+    assert hp_lose["decision"] == "fallback_default_m2"
+    assert hp_lose["selected_params"] == default_p
+    assert hp_lose["n_seeds_improved"] == 0
+
+
+def test_m3_stop_on_plateau_resume_replay_and_best_trial_guard() -> None:
+    """Verify StopOnPlateau resume replay skips PRUNED/FAIL and best-trial selector requires zero_trunc."""
+    optuna = pytest.importorskip("optuna")
+    import src.models.model_lgbm as model_lgbm
+    from src.models.tuning_utils import StopOnPlateau
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="minimize")
+    dists = {"learning_rate": optuna.distributions.FloatDistribution(0.015, 0.08, log=True)}
+
+    # Trial 0: COMPLETE, best=0.4000, verified=True
+    study.add_trial(
+        optuna.trial.create_trial(
+            params={"learning_rate": 0.05},
+            distributions=dists,
+            value=0.4000,
+            state=optuna.trial.TrialState.COMPLETE,
+            user_attrs={"zero_truncation_verified": True},
+        )
+    )
+    # Trial 1: PRUNED (must not increment stale)
+    study.add_trial(
+        optuna.trial.create_trial(
+            params={"learning_rate": 0.04},
+            distributions=dists,
+            state=optuna.trial.TrialState.PRUNED,
+        )
+    )
+    # Trial 2: COMPLETE, lower value 0.3900 but zero_truncation_verified=False (must be skipped by best selector)
+    study.add_trial(
+        optuna.trial.create_trial(
+            params={"learning_rate": 0.02},
+            distributions=dists,
+            value=0.3900,
+            state=optuna.trial.TrialState.COMPLETE,
+            user_attrs={"zero_truncation_verified": False},
+        )
+    )
+    # Trial 3: COMPLETE, 0.3980 (improves over 0.4000 if 0.3900 wasn't there; here stale=1 vs 0.3900)
+    study.add_trial(
+        optuna.trial.create_trial(
+            params={"learning_rate": 0.03},
+            distributions=dists,
+            value=0.3980,
+            state=optuna.trial.TrialState.COMPLETE,
+            user_attrs={"zero_truncation_verified": True},
+        )
+    )
+    # Trial 4: COMPLETE, 0.3981 (stale=2 -> hits patience=2)
+    study.add_trial(
+        optuna.trial.create_trial(
+            params={"learning_rate": 0.035},
+            distributions=dists,
+            value=0.3981,
+            state=optuna.trial.TrialState.COMPLETE,
+            user_attrs={"zero_truncation_verified": True},
+        )
+    )
+
+    cb = StopOnPlateau(patience=2, min_delta=0.0005)
+    reached = model_lgbm._replay_stop_on_plateau(study, cb)
+    assert reached is True
+    assert cb.best == pytest.approx(0.3900)
+    assert cb.stale == 2
+
+    best_verified = model_lgbm._load_best_complete_trial(study)
+    assert best_verified.number == 3
+    assert best_verified.value == pytest.approx(0.3980)
+
 
 
