@@ -15,10 +15,14 @@ Aligned with `config/config.yaml`, `config/core_families.json`, and Section 2.4 
 from __future__ import annotations
 
 import argparse
+import gc
+import hashlib
 import inspect
 import json
+import os
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +70,9 @@ DEFAULT_DATASET_PATH = REPO_ROOT / "data" / "artifacts" / "ml_base_dataset.parqu
 DEFAULT_PRED_PATH = REPO_ROOT / "data" / "artifacts" / "quantile_predictions.parquet"
 DEFAULT_METRICS_PATH = REPO_ROOT / "data" / "artifacts" / "metrics" / "quantile.json"
 DEFAULT_TUNING_DIR = REPO_ROOT / "data" / "artifacts" / "tuning"
+DEFAULT_IF_TUNING_PATH = DEFAULT_TUNING_DIR / "isolation_forest_best_params.json"
+DEFAULT_PLATEAU_PATIENCE = 12
+DEFAULT_PLATEAU_MIN_DELTA_PINBALL = 0.05
 
 CATEGORICAL_FEATURES: tuple[str, ...] = (
     "store_nbr",
@@ -76,6 +83,7 @@ CATEGORICAL_FEATURES: tuple[str, ...] = (
     "ml_cluster_id",
 )
 FORBIDDEN_FEATURES: set[str] = {
+    "promo_lead_1",
     "transactions",
     "transactions_day",
     "is_anomaly_day",
@@ -85,6 +93,22 @@ FORBIDDEN_FEATURES: set[str] = {
     "sales",
     "date",
 }
+CQR_CALIB_SOURCES: dict[str, tuple[str, ...]] = {
+    "fold_1": ("cv_season", "cv_recent_1", "cv_recent_2"),
+    "fold_2": ("cv_season", "cv_recent_1", "cv_recent_2", "fold_1"),
+    "local_test": ("cv_season", "cv_recent_1", "cv_recent_2", "fold_1", "fold_2"),
+}
+T031_PROTOCOL_NOTES: str = (
+    "Academic honesty & protocol notes (SS-TSF-2026-V4.1): "
+    "(1) Feature v2 and v4.1 upgrades were designed after M0 (v4) error analysis — "
+    "local_test validates post-error-analysis improvement and is NOT a first-open blind test; "
+    "(2) config/core_families.json (Top 10) was locked on 2016-06-29..2017-06-28, slightly "
+    "post-dating cv_season (2016-07-31..2016-08-15); "
+    "(3) Asymmetric CQR uses strictly causal past out-of-fold refit predictions from CV folds "
+    "that also served as Stage A Optuna objectives; "
+    "(4) Quantile LightGBM models fit on log1p(sales) while Optuna evaluates Pinball Loss "
+    "on original sales scale (after expm1 + clip >= 0) to match Dashboard/metrics contract."
+)
 OUTPUT_COLUMNS: list[str] = [
     "split_name",
     "date",
@@ -414,6 +438,239 @@ def run_quantile_training(
     return preds_df, metrics_payload
 
 
+def _resolve_quantile_if_params(
+    cfg: dict[str, Any],
+    if_tuning_path: str | Path = DEFAULT_IF_TUNING_PATH,
+) -> dict[str, Any]:
+    """Load T026 Isolation Forest best params for T031, falling back cleanly to config.yaml."""
+    default_contam = float(cfg["unsupervised"]["isolation_forest"]["contamination"])
+    default_n_est = int(cfg["v41"]["unsupervised_v41"]["isolation_forest"]["n_estimators"])
+    default_n_init_km = int(cfg["v41"]["unsupervised_v41"]["kmeans"]["n_init"])
+    default_max_samples: int | float | str = 256
+
+    path = Path(if_tuning_path)
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        bp = data.get("best_params") if isinstance(data, dict) else None
+        if isinstance(bp, dict) and "contamination" in bp:
+            raw_contam = bp["contamination"]
+            if isinstance(raw_contam, bool):
+                raise ValueError(f"Invalid IF contamination in {path}: {raw_contam!r}")
+            contam = float(raw_contam)
+            raw_n_est = bp.get("n_estimators", default_n_est)
+            if isinstance(raw_n_est, bool):
+                raise ValueError(f"Invalid IF n_estimators in {path}: {raw_n_est!r}")
+            n_est = int(raw_n_est)
+            raw_ms = bp.get("max_samples", default_max_samples)
+            if isinstance(raw_ms, bool):
+                raise ValueError(f"Invalid IF max_samples in {path}: {raw_ms!r}")
+            max_samples: int | float | str = (
+                int(raw_ms)
+                if isinstance(raw_ms, (int, np.integer))
+                else (float(raw_ms) if isinstance(raw_ms, (float, np.floating)) else str(raw_ms))
+            )
+            if not np.isfinite(contam) or not (0.0 < contam < 0.5):
+                raise ValueError(f"Invalid IF contamination in {path}: {contam!r}")
+            if n_est <= 0:
+                raise ValueError(f"Invalid IF n_estimators in {path}: {n_est!r}")
+            if isinstance(max_samples, int) and max_samples <= 0:
+                raise ValueError(f"Invalid IF max_samples in {path}: {max_samples!r}")
+            if isinstance(max_samples, float) and (
+                not np.isfinite(max_samples) or not (0.0 < max_samples <= 1.0)
+            ):
+                raise ValueError(f"Invalid IF float max_samples in {path}: {max_samples!r}")
+            if isinstance(max_samples, str) and max_samples != "auto":
+                raise ValueError(f"Invalid IF str max_samples in {path}: {max_samples!r}")
+            return {
+                "contamination": contam,
+                "max_samples": max_samples,
+                "n_estimators": n_est,
+                "n_init_km": default_n_init_km,
+                "source": path.name,
+                "from_t026_artifact": True,
+            }
+        raise ValueError(f"Malformed T026 IF tuning JSON at {path}: missing best_params.contamination")
+
+    print(
+        f"[T031 WARNING] T026 IF artifact not found at '{path}'; "
+        f"falling back to config.yaml defaults (contamination={default_contam}, "
+        f"max_samples={default_max_samples}, n_estimators={default_n_est}, n_init_km={default_n_init_km}).",
+        flush=True,
+    )
+    return {
+        "contamination": default_contam,
+        "max_samples": default_max_samples,
+        "n_estimators": default_n_est,
+        "n_init_km": default_n_init_km,
+        "source": "config_default_fallback",
+        "from_t026_artifact": False,
+    }
+
+
+def _filter_core_train_store_level(
+    full_df: pd.DataFrame,
+    dates_arr: pd.Series,
+    is_missing_arr: np.ndarray,
+    core_arr: np.ndarray,
+    cutoff_date: str | pd.Timestamp,
+) -> pd.DataFrame:
+    """Compute store-level `first_positive_sale_date` across ALL 33 families in Train, then slice Top 10."""
+    cutoff_ts = pd.Timestamp(cutoff_date).normalize()
+    all_train_mask = ((dates_arr <= cutoff_ts) & (~is_missing_arr)).to_numpy(dtype=bool)
+    train_meta = full_df.loc[all_train_mask, ["date", "store_nbr", "sales"]]
+    keep_all, _ = build_train_filter_and_weights(
+        train_meta, filter_pre_opening=True, use_time_decay=False
+    )
+    keep_full = np.zeros(len(full_df), dtype=bool)
+    keep_full[all_train_mask] = keep_all.to_numpy(dtype=bool)
+    return full_df.loc[keep_full & core_arr].copy()
+
+
+def _make_optuna_sqlite_url(storage_path: Path) -> str:
+    """Build a Windows-safe SQLite URL for Optuna RDBStorage (handles spaces & Unicode)."""
+    resolved = storage_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from sqlalchemy.engine import URL
+
+        return URL.create("sqlite", database=str(resolved)).render_as_string(hide_password=False)
+    except Exception:
+        return f"sqlite:///{resolved.as_posix()}"
+
+
+def _build_quantile_run_signature(
+    *,
+    feature_cols: Sequence[str],
+    cv_folds: Sequence[Mapping[str, Any]],
+    if_params: Mapping[str, Any],
+    core_families: Sequence[str],
+    seed: int,
+    n_trials: int,
+    init_trees: int,
+    max_trees_cap: int,
+    early_stop: int,
+    plateau_patience: int,
+    plateau_min_delta: float,
+) -> str:
+    """Compute deterministic SHA-256 signature to guard `--resume` against config drift."""
+    payload = {
+        "feature_cols": list(feature_cols),
+        "cv_folds": [
+            {
+                "fold_name": str(f["fold_name"]),
+                "inner_train_end": str(f["inner_train_end"]),
+                "inner_val_start": str(f["inner_val_start"]),
+                "inner_val_end": str(f["inner_val_end"]),
+                "outer_val_start": str(f["outer_val_start"]),
+                "outer_val_end": str(f["outer_val_end"]),
+            }
+            for f in cv_folds
+        ],
+        "if_params": {
+            "contamination": float(if_params["contamination"]),
+            "max_samples": if_params["max_samples"],
+            "n_estimators": int(if_params["n_estimators"]),
+            "n_init_km": int(if_params["n_init_km"]),
+        },
+        "core_families": list(core_families),
+        "seed": int(seed),
+        "n_trials": int(n_trials),
+        "init_trees": int(init_trees),
+        "max_trees_cap": int(max_trees_cap),
+        "early_stop": int(early_stop),
+        "plateau_patience": int(plateau_patience),
+        "plateau_min_delta": float(plateau_min_delta),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _replay_stop_on_plateau(study: optuna.Study, plateau_cb: StopOnPlateau) -> bool:
+    """Restore StopOnPlateau counters strictly from COMPLETE trials on `--resume`."""
+    trials = sorted(study.trials, key=lambda t: t.number)
+    for trial in trials:
+        if (
+            trial.state != optuna.trial.TrialState.COMPLETE
+            or trial.value is None
+            or not np.isfinite(trial.value)
+        ):
+            continue
+        value = float(trial.value)
+        improved = (
+            (plateau_cb.best - value > 0.0)
+            if plateau_cb.min_delta == 0.0
+            else (plateau_cb.best - value >= plateau_cb.min_delta)
+        )
+        if improved:
+            plateau_cb.best = value
+            plateau_cb.stale = 0
+        else:
+            plateau_cb.stale += 1
+    return bool(plateau_cb.stale >= plateau_cb.patience)
+
+
+def _load_best_complete_trial(
+    study: optuna.Study,
+    *,
+    require_zero_truncation: bool = True,
+) -> optuna.trial.FrozenTrial:
+    """Select lowest-objective COMPLETE trial (and enforce zero_truncation_verified when official)."""
+    complete = [
+        t
+        for t in study.trials
+        if t.state == optuna.trial.TrialState.COMPLETE
+        and t.value is not None
+        and np.isfinite(t.value)
+    ]
+    if not complete:
+        raise RuntimeError(
+            f"Study '{study.study_name}' has 0 COMPLETE finite trials; cannot select best_params."
+        )
+    if require_zero_truncation:
+        verified = [t for t in complete if bool(t.user_attrs.get("zero_truncation_verified", False))]
+        if not verified:
+            raise RuntimeError(
+                f"Study '{study.study_name}': no COMPLETE trial passed zero_truncation_verified=True "
+                f"(out of {len(complete)} COMPLETE trials); refusing official publish."
+            )
+        candidates = verified
+    else:
+        candidates = complete
+    return min(candidates, key=lambda t: (float(t.value), int(t.number)))
+
+
+def _get_cqr_calib_sources() -> dict[str, tuple[str, ...]]:
+    """Return strictly causal out-of-fold calibration sources per evaluation split."""
+    return {k: tuple(v) for k, v in CQR_CALIB_SOURCES.items()}
+
+
+def _validate_quantile_outputs_contract(
+    preds_df: pd.DataFrame, metrics_payload: Mapping[str, Any]
+) -> None:
+    """Validate Parquet predictions against Dashboard contract and JSON against merge_metrics."""
+    from dashboard.common.forecast import validate_predictions
+
+    prev_cwd = Path.cwd()
+    switched = False
+    try:
+        if not (prev_cwd / "config" / "config.yaml").is_file() and (REPO_ROOT / "config" / "config.yaml").is_file():
+            os.chdir(REPO_ROOT)
+            switched = True
+        validate_predictions(preds_df.copy(), "quantile_predictions.parquet", quantiles=True)
+    finally:
+        if switched:
+            os.chdir(prev_cwd)
+
+    for key in ("pinball_p10", "pinball_p50", "pinball_p90", "empirical_coverage_pct"):
+        val = metrics_payload.get(key)
+        if type(val) not in (int, float) or not np.isfinite(val) or float(val) < 0.0:
+            raise ValueError(f"Invalid metrics/quantile.json field '{key}': {val!r}")
+    if float(metrics_payload["empirical_coverage_pct"]) > 100.0:
+        raise ValueError(
+            f"empirical_coverage_pct out of [0, 100]: {metrics_payload['empirical_coverage_pct']!r}"
+        )
+
+
 def _suggest_quantile_params(trial: optuna.Trial, alpha: float) -> dict[str, Any]:
     """Suggest LightGBM hyperparameters for a single quantile level."""
     min_child_low, min_child_high = (20, 300) if np.isclose(alpha, 0.50) else (50, 400)
@@ -551,7 +808,15 @@ def run_quantile_training_v41(
     pred_path: str | Path = DEFAULT_PRED_PATH,
     metrics_path: str | Path = DEFAULT_METRICS_PATH,
     tuning_dir: str | Path = DEFAULT_TUNING_DIR,
+    if_tuning_path: str | Path = DEFAULT_IF_TUNING_PATH,
     n_trials_override: int | None = None,
+    resume: bool = False,
+    dry_run: bool = False,
+    plateau_patience: int = DEFAULT_PLATEAU_PATIENCE,
+    plateau_min_delta: float = DEFAULT_PLATEAU_MIN_DELTA_PINBALL,
+    init_trees_override: int | None = None,
+    max_trees_cap_override: int | None = None,
+    early_stop_override: int | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Run T031 v4.1: separate Optuna TPE for P10/P50/P90, 100% Refit, and Asymmetric CQR."""
     assert FORBIDDEN_FEATURES.isdisjoint(FULL_FEATURE_COLUMNS_V2)
@@ -564,23 +829,75 @@ def run_quantile_training_v41(
     horizon = int(cfg["forecast"]["horizon"])
     tuning_cfg = cfg["v41"]["tuning"]
     seed = int(tuning_cfg["seed"])
-    n_trials = int(n_trials_override) if n_trials_override is not None else int(tuning_cfg["quantile_trials_per_alpha"])
-    min_delta = float(tuning_cfg["plateau_min_delta"])
     cqr_cfg = tuning_cfg["cqr"]
     alpha_low = float(cqr_cfg["alpha_low"])
     alpha_high = float(cqr_cfg["alpha_high"])
-    init_trees = int(cfg["v41"]["cv"]["init_trees"])
-    max_trees_cap = int(cfg["v41"]["cv"]["max_trees_cap"])
-    early_stop = int(cfg["v41"]["cv"]["early_stopping_rounds"])
     refit_folds = tuple(cfg["v41"]["cv"]["refit_local_test_folds"])
     alphas = [float(a) for a in cfg["quantiles"]["alphas"]]
     assert alphas == [0.10, 0.50, 0.90]
 
+    if dry_run:
+        n_trials = int(n_trials_override) if n_trials_override is not None else 2
+        init_trees = int(init_trees_override) if init_trees_override is not None else 200
+        max_trees_cap = int(max_trees_cap_override) if max_trees_cap_override is not None else 400
+        early_stop = int(early_stop_override) if early_stop_override is not None else 20
+    else:
+        n_trials = (
+            int(n_trials_override)
+            if n_trials_override is not None
+            else int(tuning_cfg["quantile_trials_per_alpha"])
+        )
+        init_trees = (
+            int(init_trees_override)
+            if init_trees_override is not None
+            else int(cfg["v41"]["cv"]["init_trees"])
+        )
+        max_trees_cap = (
+            int(max_trees_cap_override)
+            if max_trees_cap_override is not None
+            else int(cfg["v41"]["cv"]["max_trees_cap"])
+        )
+        early_stop = (
+            int(early_stop_override)
+            if early_stop_override is not None
+            else int(cfg["v41"]["cv"]["early_stopping_rounds"])
+        )
+
+    if_params = _resolve_quantile_if_params(cfg, if_tuning_path=if_tuning_path)
     scope_rel = Path(cfg["quantiles"]["scope_file"])
     scope_path = scope_rel if scope_rel.is_absolute() else (REPO_ROOT / scope_rel)
     core_families = load_core_families(scope_path)
     core_set = set(core_families)
     feature_cols = list(FULL_FEATURE_COLUMNS_V2)
+
+    # Isolate dry-run outputs so official artifacts are NEVER overwritten during dry-run.
+    tuning_root = Path(tuning_dir)
+    if dry_run:
+        dry_root = tuning_root / "dry_run"
+        tuning_out = dry_root
+        pred_out = dry_root / "quantile_predictions.parquet"
+        metrics_out = dry_root / "quantile.json"
+        ckpt_dir = dry_root / "checkpoints"
+    else:
+        tuning_out = tuning_root
+        pred_out = Path(pred_path)
+        metrics_out = Path(metrics_path)
+        ckpt_dir = tuning_root / "checkpoints"
+
+    run_signature = _build_quantile_run_signature(
+        feature_cols=feature_cols,
+        cv_folds=cv_folds,
+        if_params=if_params,
+        core_families=core_families,
+        seed=seed,
+        n_trials=n_trials,
+        init_trees=init_trees,
+        max_trees_cap=max_trees_cap,
+        early_stop=early_stop,
+        plateau_patience=plateau_patience,
+        plateau_min_delta=plateau_min_delta,
+    )
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
     t_total0 = time.perf_counter()
     df = pd.read_parquet(dataset_path)
@@ -597,8 +914,14 @@ def run_quantile_training_v41(
     dates_arr = pd.to_datetime(shared_base_v2["date"]).dt.normalize()
 
     print(
-        f"T031 Quantile v4.1: alphas={alphas} | n_trials={n_trials}/alpha | "
-        f"features={len(feature_cols)} (X_full_v2) | seed={seed} | init_trees={init_trees}, ES={early_stop}"
+        f"T031 Quantile v4.1 (dry_run={dry_run}, resume={resume}): alphas={alphas} | "
+        f"n_trials={n_trials}/alpha | features={len(feature_cols)} (X_full_v2) | "
+        f"IF(contam={if_params['contamination']}, max_samples={if_params['max_samples']}, "
+        f"n_est={if_params['n_estimators']}, from_t026={if_params['from_t026_artifact']}) | "
+        f"seed={seed} | init_trees={init_trees}, cap={max_trees_cap}, ES={early_stop} | "
+        f"plateau(patience={plateau_patience}, min_delta={plateau_min_delta}) | "
+        f"py={python_version} | sig={run_signature}",
+        flush=True,
     )
 
     # Precompute 5 CV fold tuning splits ONCE (strictly fit IF & K-Means on inner_train_end).
@@ -613,24 +936,27 @@ def run_quantile_training_v41(
             feature_version="v2",
             base_df=shared_base_v2,
             score_end_date=fold["inner_val_end"],
-            n_estimators_if=500,
-            n_init_km=100,
+            contamination=float(if_params["contamination"]),
+            n_estimators_if=int(if_params["n_estimators"]),
+            max_samples_if=if_params["max_samples"],
+            n_init_km=int(if_params["n_init_km"]),
         )
-        ite = pd.Timestamp(fold["inner_train_end"])
         ivs = pd.Timestamp(fold["inner_val_start"])
         ive = pd.Timestamp(fold["inner_val_end"])
         ovs = pd.Timestamp(fold["outer_val_start"])
         ove = pd.Timestamp(fold["outer_val_end"])
 
-        itr_mask = (dates_arr <= ite) & core_arr & (~is_missing_arr)
+        # Compute store-level first_positive_sale_date on ALL 33 families in Train before Top 10 slice.
+        itr_df = _filter_core_train_store_level(
+            full_df=full_df,
+            dates_arr=dates_arr,
+            is_missing_arr=is_missing_arr,
+            core_arr=core_arr,
+            cutoff_date=fold["inner_train_end"],
+        )
         iva_mask = (dates_arr >= ivs) & (dates_arr <= ive) & core_arr & (~is_missing_arr)
         ova_mask = (dates_arr >= ovs) & (dates_arr <= ove) & core_arr
 
-        itr_df = full_df.loc[itr_mask].copy()
-        keep_mask, _ = build_train_filter_and_weights(
-            itr_df, filter_pre_opening=True, use_time_decay=False
-        )
-        itr_df = itr_df.loc[keep_mask]
         iva_df = full_df.loc[iva_mask].copy()
         ova_df = full_df.loc[ova_mask].copy()
         assert len(ova_df) == horizon * 54 * len(core_families)
@@ -649,9 +975,14 @@ def run_quantile_training_v41(
                 "y_ov": np.clip(ova_df["sales"].to_numpy(dtype=np.float64), 0.0, None),
             }
         )
-    print(f"Prepared 5 CV inner-train/inner-val/outer-val matrices in {time.perf_counter() - t_feat0:.2f}s")
+        del full_df
+    gc.collect()
+    print(
+        f"Prepared 5 CV inner-train/inner-val/outer-val matrices in {time.perf_counter() - t_feat0:.2f}s",
+        flush=True,
+    )
 
-    # Stage A: Run 3 independent Optuna TPE studies for P10, P50, P90.
+    # Stage A: Run 3 independent Optuna TPE studies for P10, P50, P90 with SQLite checkpointing.
     best_params_by_alpha: dict[float, dict[str, Any]] = {}
     best_iters_by_alpha: dict[float, dict[str, int]] = {}
     study_meta_by_alpha: dict[float, dict[str, Any]] = {}
@@ -659,59 +990,137 @@ def run_quantile_training_v41(
     for alpha in alphas:
         label = f"p{int(round(alpha * 100))}"
         model_name = f"quantile_{label}"
-        t_st0 = time.perf_counter()
+        study_name = f"{model_name}_v41{'_dry_run' if dry_run else ''}"
+        db_path = ckpt_dir / f"{model_name}_optuna.db"
+        if not resume:
+            for p_rm in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                if p_rm.is_file():
+                    p_rm.unlink()
+        storage_url = _make_optuna_sqlite_url(db_path)
 
+        t_st0 = time.perf_counter()
         study = optuna.create_study(
             direction="minimize",
             sampler=optuna.samplers.TPESampler(seed=seed, multivariate=True),
             pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1),
-            study_name=model_name,
+            study_name=study_name,
+            storage=storage_url,
+            load_if_exists=resume,
         )
-        plateau_cb = StopOnPlateau(patience=12, min_delta=min_delta)
+        existing_sig = study.user_attrs.get("run_signature")
+        if resume and existing_sig is not None and existing_sig != run_signature:
+            raise ValueError(
+                f"Resume signature mismatch for {study_name}: stored={existing_sig} != current={run_signature}. "
+                f"Re-run without --resume or delete '{db_path}'."
+            )
+        study.set_user_attr("run_signature", run_signature)
+        study.set_user_attr("alpha", float(alpha))
 
-        def objective(trial: optuna.Trial, _alpha: float = alpha, _label: str = label) -> float:
-            t_tr0 = time.perf_counter()
-            params = _suggest_quantile_params(trial, _alpha)
-            fold_scores: list[float] = []
-            fold_iters: dict[str, int] = {}
-            fold_verified: dict[str, bool] = {}
-
-            for fold_idx, fc in enumerate(cv_cache):
-                model, best_it = fit_lgbm_no_truncation(
-                    params=params,
-                    X_inner_tr=fc["x_tr"],
-                    y_inner_tr_log=fc["y_tr_log"],
-                    X_inner_va=fc["x_va"],
-                    y_inner_va_log=fc["y_va_log"],
-                    init_trees=init_trees,
-                    max_trees_cap=max_trees_cap,
-                    early_stop=early_stop,
-                    random_state=seed,
+        plateau_cb = StopOnPlateau(patience=plateau_patience, min_delta=plateau_min_delta)
+        already_plateaued = _replay_stop_on_plateau(study, plateau_cb) if resume else False
+        existing_done = len(
+            [
+                t
+                for t in study.trials
+                if t.state
+                in (
+                    optuna.trial.TrialState.COMPLETE,
+                    optuna.trial.TrialState.PRUNED,
+                    optuna.trial.TrialState.FAIL,
                 )
-                z_ov = np.asarray(model.predict(fc["x_ov"]), dtype=np.float64)
-                y_ov_pred = np.clip(np.expm1(z_ov), 0.0, None)
-                score = pinball_loss(fc["y_ov"], y_ov_pred, _alpha)
-                fold_scores.append(score)
-                fold_iters[fc["fold_name"]] = int(best_it)
-                fold_verified[fc["fold_name"]] = is_zero_truncation_verified(
-                    model, best_it, early_stop=early_stop
-                )
-                report_and_maybe_prune(trial, fold_scores, fold_idx)
+            ]
+        )
+        remaining = max(0, n_trials - existing_done)
+        trial_durations: list[float] = []
 
-            trial.set_user_attr("best_iterations_per_fold", fold_iters)
-            trial.set_user_attr("zero_truncation_per_fold", fold_verified)
-            trial.set_user_attr("fold_scores", {cv_cache[i]["fold_name"]: fold_scores[i] for i in range(len(fold_scores))})
-            elapsed = time.perf_counter() - t_tr0
-            if trial.number == 0:
+        if already_plateaued:
+            print(
+                f"  [{model_name}] Resumed study already hit StopOnPlateau "
+                f"(stale={plateau_cb.stale}/{plateau_patience}, trials={existing_done}); skipping optimize.",
+                flush=True,
+            )
+        elif remaining > 0:
+            if resume and existing_done > 0:
                 print(
-                    f"  [{model_name}] trial 0 finished in {elapsed:.2f}s | "
-                    f"mean_pinball={float(np.mean(fold_scores)):.4f} | iters={fold_iters}",
+                    f"  [{model_name}] Resuming from {existing_done}/{n_trials} trials "
+                    f"(remaining={remaining}, stale={plateau_cb.stale}/{plateau_patience})",
                     flush=True,
                 )
-            return float(np.mean(fold_scores))
 
-        study.optimize(objective, n_trials=n_trials, callbacks=[plateau_cb], show_progress_bar=False)
-        best_trial = study.best_trial
+            def objective(trial: optuna.Trial, _alpha: float = alpha, _label: str = label) -> float:
+                t_tr0 = time.perf_counter()
+                params = _suggest_quantile_params(trial, _alpha)
+                fold_scores: list[float] = []
+                fold_iters: dict[str, int] = {}
+                fold_budgets: dict[str, int] = {}
+                fold_verified: dict[str, bool] = {}
+
+                try:
+                    for fold_idx, fc in enumerate(cv_cache):
+                        model, best_it = fit_lgbm_no_truncation(
+                            params=params,
+                            X_inner_tr=fc["x_tr"],
+                            y_inner_tr_log=fc["y_tr_log"],
+                            X_inner_va=fc["x_va"],
+                            y_inner_va_log=fc["y_va_log"],
+                            init_trees=init_trees,
+                            max_trees_cap=max_trees_cap,
+                            early_stop=early_stop,
+                            random_state=seed,
+                        )
+                        z_ov = np.asarray(model.predict(fc["x_ov"]), dtype=np.float64)
+                        y_ov_pred = np.clip(np.expm1(z_ov), 0.0, None)
+                        score = pinball_loss(fc["y_ov"], y_ov_pred, _alpha)
+                        fold_scores.append(score)
+                        fold_iters[fc["fold_name"]] = int(best_it)
+                        fold_budgets[fc["fold_name"]] = int(model.n_estimators)
+                        fold_verified[fc["fold_name"]] = is_zero_truncation_verified(
+                            model, best_it, early_stop=early_stop
+                        )
+                        report_and_maybe_prune(trial, fold_scores, fold_idx)
+                except optuna.TrialPruned:
+                    elapsed = time.perf_counter() - t_tr0
+                    trial_durations.append(elapsed)
+                    avg_s = float(np.mean(trial_durations))
+                    left = max(0, n_trials - (trial.number + 1))
+                    print(
+                        f"  [quantile_{_label}] T{trial.number:02d}/{n_trials - 1:02d} PRUNED "
+                        f"(folds={len(fold_scores)}/5, running_pinball={float(np.mean(fold_scores)):.4f}) "
+                        f"in {elapsed:.1f}s | ETA~{avg_s * left / 60.0:.1f}m",
+                        flush=True,
+                    )
+                    raise
+
+                mean_score = float(np.mean(fold_scores))
+                all_ok = bool(all(fold_verified.values()))
+                trial.set_user_attr("best_iterations_per_fold", fold_iters)
+                trial.set_user_attr("tree_budgets_per_fold", fold_budgets)
+                trial.set_user_attr("zero_truncation_per_fold", fold_verified)
+                trial.set_user_attr("zero_truncation_verified", all_ok)
+                trial.set_user_attr(
+                    "fold_scores",
+                    {cv_cache[i]["fold_name"]: float(fold_scores[i]) for i in range(len(fold_scores))},
+                )
+                elapsed = time.perf_counter() - t_tr0
+                trial_durations.append(elapsed)
+                avg_s = float(np.mean(trial_durations))
+                left = max(0, n_trials - (trial.number + 1))
+                print(
+                    f"  [quantile_{_label}] T{trial.number:02d}/{n_trials - 1:02d} COMPLETE "
+                    f"pinball={mean_score:.4f} | zero_trunc={all_ok} | iters={fold_iters} | "
+                    f"{elapsed:.1f}s | ETA~{avg_s * left / 60.0:.1f}m",
+                    flush=True,
+                )
+                return mean_score
+
+            study.optimize(
+                objective,
+                n_trials=remaining,
+                callbacks=[plateau_cb],
+                show_progress_bar=False,
+            )
+
+        best_trial = _load_best_complete_trial(study, require_zero_truncation=not dry_run)
         best_params = {
             "objective": "quantile",
             "alpha": float(alpha),
@@ -719,10 +1128,15 @@ def run_quantile_training_v41(
             **best_trial.params,
         }
         best_iters = dict(best_trial.user_attrs["best_iterations_per_fold"])
+        tree_budgets = dict(best_trial.user_attrs.get("tree_budgets_per_fold", {}))
         fold_verified = dict(best_trial.user_attrs["zero_truncation_per_fold"])
         all_verified = bool(all(fold_verified.values()))
         fold_scores_map = dict(best_trial.user_attrs["fold_scores"])
         cv_std = float(np.std(list(fold_scores_map.values()), ddof=0))
+        n_complete = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
+        n_pruned = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED)
+        n_fail = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.FAIL)
+        stopped_by_plateau = bool(plateau_cb.stale >= plateau_patience)
 
         try:
             raw_imp = optuna.importance.get_param_importances(study)
@@ -734,12 +1148,18 @@ def run_quantile_training_v41(
         best_iters_by_alpha[alpha] = best_iters
         study_meta_by_alpha[alpha] = {
             "model_name": model_name,
+            "best_trial_number": int(best_trial.number),
             "best_value": float(best_trial.value),
             "cv_std": cv_std,
+            "n_trials_configured": n_trials,
             "n_trials_run": len(study.trials),
-            "n_complete": sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE),
-            "n_pruned": sum(1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED),
+            "n_complete": n_complete,
+            "n_pruned": n_pruned,
+            "n_fail": n_fail,
+            "stopped_by_plateau": stopped_by_plateau,
+            "plateau_stale": int(plateau_cb.stale),
             "best_iterations_per_fold": best_iters,
+            "tree_budgets_per_fold": tree_budgets,
             "zero_truncation_verified": all_verified,
             "zero_truncation_per_fold": fold_verified,
             "fold_scores": fold_scores_map,
@@ -748,15 +1168,27 @@ def run_quantile_training_v41(
         }
         print(
             f"  [{model_name}] DONE in {study_meta_by_alpha[alpha]['study_seconds']:.1f}s | "
-            f"trials={len(study.trials)} (complete={study_meta_by_alpha[alpha]['n_complete']}, "
-            f"pruned={study_meta_by_alpha[alpha]['n_pruned']}) | "
+            f"best_trial=#{best_trial.number} | trials={len(study.trials)} "
+            f"(complete={n_complete}, pruned={n_pruned}, fail={n_fail}, plateau={stopped_by_plateau}) | "
             f"best_pinball={best_trial.value:.4f} ± {cv_std:.4f} | "
             f"zero_trunc={all_verified} | iters={best_iters}",
             flush=True,
         )
 
+    zero_trunc_by_alpha = {
+        f"p{int(round(a * 100))}": bool(study_meta_by_alpha[a]["zero_truncation_verified"])
+        for a in alphas
+    }
+    all_zero_trunc_verified = bool(all(zero_trunc_by_alpha.values()))
+    if not dry_run and not all_zero_trunc_verified:
+        raise RuntimeError(
+            f"Refusing to publish official T031 artifacts: zero_truncation_verified=False "
+            f"({zero_trunc_by_alpha})."
+        )
+
     # Free CV early-stopping matrices before Refit.
     cv_cache.clear()
+    gc.collect()
 
     # Stage B: Refit 100% Train for each CV fold (using THAT fold's own best_iter) & local_test.
     oof_raw_frames: list[pd.DataFrame] = []
@@ -775,17 +1207,19 @@ def run_quantile_training_v41(
             config=cfg,
             feature_version="v2",
             base_df=shared_base_v2,
-            n_estimators_if=500,
-            n_init_km=100,
+            contamination=float(if_params["contamination"]),
+            n_estimators_if=int(if_params["n_estimators"]),
+            max_samples_if=if_params["max_samples"],
+            n_init_km=int(if_params["n_init_km"]),
         )
-        tr_mask = (dates_arr <= train_end_ts) & core_arr & (~is_missing_arr)
+        tr_df = _filter_core_train_store_level(
+            full_df=full_df,
+            dates_arr=dates_arr,
+            is_missing_arr=is_missing_arr,
+            core_arr=core_arr,
+            cutoff_date=train_end_ts,
+        )
         ov_mask = (dates_arr >= ovs) & (dates_arr <= ove) & core_arr
-
-        tr_df = full_df.loc[tr_mask].copy()
-        keep_mask, _ = build_train_filter_and_weights(
-            tr_df, filter_pre_opening=True, use_time_decay=False
-        )
-        tr_df = tr_df.loc[keep_mask]
         ov_df = full_df.loc[ov_mask].copy()
         assert len(ov_df) == horizon * 54 * len(core_families)
 
@@ -811,6 +1245,11 @@ def run_quantile_training_v41(
             iters_used[label] = n_est
         refit_fit_seconds[fname] = round(time.perf_counter() - t_sp, 2)
         best_iters_by_split[fname] = iters_used
+        print(
+            f"  [Refit {fname:11s}] iters={iters_used} | train_rows={len(tr_df):,} | "
+            f"{refit_fit_seconds[fname]:.1f}s",
+            flush=True,
+        )
 
         oof_raw_frames.append(
             pd.DataFrame(
@@ -827,6 +1266,8 @@ def run_quantile_training_v41(
                 }
             )
         )
+        del full_df, tr_df, ov_df, x_tr, x_ov
+        gc.collect()
 
     # Local test Refit using strict ceil(mean(best_iter)) of configured 2017 folds.
     lt_refit_trees: dict[float, int] = {}
@@ -844,14 +1285,18 @@ def run_quantile_training_v41(
         config=cfg,
         feature_version="v2",
         base_df=shared_base_v2,
-        n_estimators_if=500,
-        n_init_km=100,
+        contamination=float(if_params["contamination"]),
+        n_estimators_if=int(if_params["n_estimators"]),
+        max_samples_if=if_params["max_samples"],
+        n_init_km=int(if_params["n_init_km"]),
     )
-    lt_tr_df = lt_full.loc[(dates_arr <= lt_train_end) & core_arr & (~is_missing_arr)].copy()
-    lt_keep, _ = build_train_filter_and_weights(
-        lt_tr_df, filter_pre_opening=True, use_time_decay=False
+    lt_tr_df = _filter_core_train_store_level(
+        full_df=lt_full,
+        dates_arr=dates_arr,
+        is_missing_arr=is_missing_arr,
+        core_arr=core_arr,
+        cutoff_date=lt_train_end,
     )
-    lt_tr_df = lt_tr_df.loc[lt_keep]
     lt_ev_df = lt_full.loc[(dates_arr >= lt_start) & (dates_arr <= lt_end) & core_arr].copy()
     assert len(lt_ev_df) == horizon * 54 * len(core_families)
 
@@ -877,6 +1322,11 @@ def run_quantile_training_v41(
         lt_iters_used[label] = n_est
     refit_fit_seconds["local_test"] = round(time.perf_counter() - t_lt, 2)
     best_iters_by_split["local_test"] = lt_iters_used
+    print(
+        f"  [Refit local_test ] iters={lt_iters_used} | train_rows={len(lt_tr_df):,} | "
+        f"{refit_fit_seconds['local_test']:.1f}s",
+        flush=True,
+    )
 
     lt_raw_df = pd.DataFrame(
         {
@@ -891,9 +1341,14 @@ def run_quantile_training_v41(
             "p90_raw": lt_raw_preds[0.90],
         }
     )
+    del lt_full, lt_tr_df, lt_ev_df, x_lt_tr, x_lt_ev
+    gc.collect()
 
     # Save 3 TuningStudyArtifact files.
-    tuning_out = Path(tuning_dir)
+    plateau_delta_note = (
+        f"Calibrated for sales-scale Pinball Loss (~30-95 units; patience={plateau_patience}, "
+        f"min_delta={plateau_min_delta}, COMPLETE trials only)."
+    )
     for alpha in alphas:
         label = f"p{int(round(alpha * 100))}"
         meta = study_meta_by_alpha[alpha]
@@ -901,20 +1356,38 @@ def run_quantile_training_v41(
             "model_name": meta["model_name"],
             "milestone": "m3_tuned",
             "seed": seed,
+            "random_state": seed,
+            "feature_version": "v2",
+            "feature_set_name": "X_full_v2",
+            "n_features": len(feature_cols),
+            "best_trial_number": meta["best_trial_number"],
             "best_params": best_params_by_alpha[alpha],
             "best_iterations_per_fold": meta["best_iterations_per_fold"],
+            "tree_budgets_per_fold": meta["tree_budgets_per_fold"],
             "refit_n_estimators": int(lt_refit_trees[alpha]),
             "refit_local_test_folds": list(refit_folds),
             "cv_mean_rmsle": round(meta["best_value"], 6),
             "cv_std_rmsle": round(meta["cv_std"], 6),
+            "cv_mean_pinball": round(meta["best_value"], 6),
+            "cv_std_pinball": round(meta["cv_std"], 6),
             "metric_name": f"pinball_loss_alpha_{alpha:.2f}",
             "cv_fold_scores": {k: round(float(v), 6) for k, v in meta["fold_scores"].items()},
             "param_importances": meta["param_importances"],
             "zero_truncation_verified": bool(meta["zero_truncation_verified"]),
             "zero_truncation_per_fold": meta["zero_truncation_per_fold"],
+            "n_trials_configured": meta["n_trials_configured"],
             "n_trials_run": meta["n_trials_run"],
             "n_complete": meta["n_complete"],
             "n_pruned": meta["n_pruned"],
+            "n_fail": meta["n_fail"],
+            "stopped_by_plateau": meta["stopped_by_plateau"],
+            "plateau_patience": int(plateau_patience),
+            "plateau_min_delta": float(plateau_min_delta),
+            "plateau_min_delta_note": plateau_delta_note,
+            "unsupervised_params": if_params,
+            "protocol_notes": T031_PROTOCOL_NOTES,
+            "python_version": python_version,
+            "run_signature": run_signature,
             "study_seconds": meta["study_seconds"],
         }
         save_tuning_artifact(tuning_out / f"quantile_{label}_best_params.json", payload)
@@ -926,11 +1399,7 @@ def run_quantile_training_v41(
         "fold_2": oof_all_df.loc[oof_all_df["split_name"] == "fold_2"].reset_index(drop=True),
         "local_test": lt_raw_df.reset_index(drop=True),
     }
-    calib_sources: dict[str, list[str]] = {
-        "fold_1": ["cv_season", "cv_recent_1", "cv_recent_2"],
-        "fold_2": ["cv_season", "cv_recent_1", "cv_recent_2", "fold_1"],
-        "local_test": ["cv_season", "cv_recent_1", "cv_recent_2", "fold_1", "fold_2"],
-    }
+    calib_sources = _get_cqr_calib_sources()
 
     global_preds: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     group_preds: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -971,7 +1440,8 @@ def run_quantile_training_v41(
     cqr_mode, cqr_reason = _choose_cqr_mode_from_cv(global_metrics, group_metrics)
     chosen_preds = group_preds if cqr_mode == "groupwise" else global_preds
     chosen_metrics = group_metrics if cqr_mode == "groupwise" else global_metrics
-    print(f"\n[Asymmetric CQR] Selected mode='{cqr_mode}' ({cqr_reason})")
+    q_lo_hi_scope = "applied_global" if cqr_mode == "global" else "global_reference"
+    print(f"\n[Asymmetric CQR] Selected mode='{cqr_mode}' ({cqr_reason})", flush=True)
 
     split_frames: list[pd.DataFrame] = []
     split_metrics_out: dict[str, dict[str, Any]] = {}
@@ -1007,7 +1477,8 @@ def run_quantile_training_v41(
             **chosen_metrics[sp_name],
             "raw_before_cqr": raw_metrics[sp_name],
             "cqr_global_offsets": global_offsets[sp_name],
-            "cqr_calib_folds": calib_sources[sp_name],
+            "cqr_groupwise_offsets": group_offsets[sp_name],
+            "cqr_calib_folds": list(calib_sources[sp_name]),
             "crossing_rows_before_sort": n_cross,
             "crossing_pct_before_sort": round(100.0 * n_cross / len(t_df), 4),
             "refit_iterations": best_iters_by_split[sp_name],
@@ -1017,7 +1488,8 @@ def run_quantile_training_v41(
         print(
             f"  [{sp_name:10s} | {cqr_mode}] Pinball=({m['pinball_p10']:.4f}, {m['pinball_p50']:.4f}, {m['pinball_p90']:.4f}) | "
             f"<P10={m['below_p10_pct']:.2f}% | >P90={m['above_p90_pct']:.2f}% | Cov={m['coverage_pct']:.2f}% | "
-            f"SS={m['mean_safety_stock']:.2f}"
+            f"SS={m['mean_safety_stock']:.2f}",
+            flush=True,
         )
 
     preds_df = (
@@ -1028,16 +1500,46 @@ def run_quantile_training_v41(
     assert len(preds_df) == 3 * horizon * 54 * 10
     assert int(preds_df.isna().sum().sum()) == 0
     assert not preds_df.duplicated(subset=["split_name", "date", "store_nbr", "family"]).any()
+    assert bool((preds_df["p10"] >= 0.0).all())
     assert bool((preds_df["p10"] <= preds_df["p50"]).all()) and bool((preds_df["p50"] <= preds_df["p90"]).all())
 
-    # Per-family breakdown on local_test (highlights CLEANING, PRODUCE, etc.)
+    # Per-family breakdown on local_test (raw, global, groupwise, and chosen).
     lt_df_final = preds_df.loc[preds_df["split_name"] == "local_test"]
+    lt_raw_frame = raw_by_split["local_test"]
+    lt_yt = lt_raw_frame["y_true"].to_numpy(dtype=np.float64)
+    lt_fams = lt_raw_frame["family"].astype(str).to_numpy()
+    lt_raw_sorted = np.sort(
+        np.column_stack(
+            [
+                lt_raw_frame["p10_raw"].to_numpy(dtype=np.float64),
+                lt_raw_frame["p50_raw"].to_numpy(dtype=np.float64),
+                lt_raw_frame["p90_raw"].to_numpy(dtype=np.float64),
+            ]
+        ),
+        axis=1,
+    )
+    gp10_lt, gp50_lt, gp90_lt = global_preds["local_test"]
+    wp10_lt, wp50_lt, wp90_lt = group_preds["local_test"]
+
     per_family_lt: dict[str, dict[str, float]] = {}
+    per_family_lt_comparison: dict[str, dict[str, dict[str, float]]] = {}
     for fam in core_families:
         sub = lt_df_final.loc[lt_df_final["family"] == fam]
         per_family_lt[fam] = _compute_tail_metrics(
             sub["y_true"].to_numpy(), sub["p10"].to_numpy(), sub["p50"].to_numpy(), sub["p90"].to_numpy()
         )
+        fmask = lt_fams == fam
+        per_family_lt_comparison[fam] = {
+            "raw_before_cqr": _compute_tail_metrics(
+                lt_yt[fmask], lt_raw_sorted[fmask, 0], lt_raw_sorted[fmask, 1], lt_raw_sorted[fmask, 2]
+            ),
+            "global": _compute_tail_metrics(
+                lt_yt[fmask], gp10_lt[fmask], gp50_lt[fmask], gp90_lt[fmask]
+            ),
+            "groupwise": _compute_tail_metrics(
+                lt_yt[fmask], wp10_lt[fmask], wp50_lt[fmask], wp90_lt[fmask]
+            ),
+        }
 
     lt = chosen_metrics["local_test"]
     val_mean = {
@@ -1058,6 +1560,8 @@ def run_quantile_training_v41(
 
     metrics_payload: dict[str, Any] = {
         "milestone": "m3_tuned",
+        "feature_version": "v2",
+        "feature_set_name": "X_full_v2",
         "cqr_mode": cqr_mode,
         "cqr_selection_reason": cqr_reason,
         "pinball_p10": lt["pinball_p10"],
@@ -1069,6 +1573,16 @@ def run_quantile_training_v41(
         "above_p90_pct": lt["above_p90_pct"],
         "q_lo": global_offsets["local_test"]["q_lo"],
         "q_hi": global_offsets["local_test"]["q_hi"],
+        "q_lo_hi_scope": q_lo_hi_scope,
+        "cqr_global_offsets": global_offsets,
+        "cqr_groupwise_offsets_local_test": group_offsets["local_test"],
+        "zero_truncation_verified": all_zero_trunc_verified,
+        "zero_truncation_by_alpha": zero_trunc_by_alpha,
+        "unsupervised_params": if_params,
+        "protocol_notes": T031_PROTOCOL_NOTES,
+        "python_version": python_version,
+        "run_signature": run_signature,
+        "dry_run": bool(dry_run),
         "val_mean": val_mean,
         "splits": split_metrics_out,
         "groupwise_comparison": {
@@ -1079,28 +1593,34 @@ def run_quantile_training_v41(
             "groupwise_offsets_local_test": group_offsets["local_test"],
         },
         "per_family_local_test": per_family_lt,
+        "per_family_local_test_comparison": per_family_lt_comparison,
         "core_families": core_families,
         "alphas": alphas,
         "n_trials_per_alpha": n_trials,
+        "plateau_patience": int(plateau_patience),
+        "plateau_min_delta": float(plateau_min_delta),
         "fit_seconds": total_wall_sec,
         "crossing_rows_before_sort": total_crossing_rows,
         "crossing_pct_before_sort": round(100.0 * total_crossing_rows / total_eval_rows, 4),
     }
 
-    pred_out = Path(pred_path)
-    metrics_out = Path(metrics_path)
+    _validate_quantile_outputs_contract(preds_df, metrics_payload)
+
     pred_out.parent.mkdir(parents=True, exist_ok=True)
     metrics_out.parent.mkdir(parents=True, exist_ok=True)
     preds_df.to_parquet(pred_out, index=False)
     save_tuning_artifact(metrics_out, metrics_payload)
 
     print(
-        f"\n[T031 Summary] mode={cqr_mode} | local_test: Pinball=({lt['pinball_p10']}, {lt['pinball_p50']}, {lt['pinball_p90']}) | "
+        f"\n[T031 Summary | dry_run={dry_run}] mode={cqr_mode} (q_lo_hi_scope={q_lo_hi_scope}) | "
+        f"zero_trunc={all_zero_trunc_verified} | "
+        f"local_test: Pinball=({lt['pinball_p10']}, {lt['pinball_p50']}, {lt['pinball_p90']}) | "
         f"<P10={lt['below_p10_pct']}% | >P90={lt['above_p90_pct']}% | Cov={lt['coverage_pct']}% | "
-        f"total_time={total_wall_sec:.1f}s"
+        f"total_time={total_wall_sec:.1f}s",
+        flush=True,
     )
-    print(f"Saved predictions: {pred_out} ({len(preds_df):,} rows)")
-    print(f"Saved metrics:     {metrics_out}")
+    print(f"Saved predictions: {pred_out} ({len(preds_df):,} rows)", flush=True)
+    print(f"Saved metrics:     {metrics_out}", flush=True)
     return preds_df, metrics_payload
 
 
@@ -1117,6 +1637,34 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="Optional override for Optuna trials per quantile alpha (default from config.yaml: 35).",
+    )
+    parser.add_argument(
+        "--if-tuning-path",
+        type=Path,
+        default=DEFAULT_IF_TUNING_PATH,
+        help="Path to T026 isolation_forest_best_params.json (falls back cleanly to config.yaml if absent).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume existing SQLite Optuna studies if run_signature matches.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run fast smoke validation into tuning/dry_run/ without touching official artifacts.",
+    )
+    parser.add_argument(
+        "--plateau-patience",
+        type=int,
+        default=DEFAULT_PLATEAU_PATIENCE,
+        help="StopOnPlateau patience (COMPLETE trials only; default: 12).",
+    )
+    parser.add_argument(
+        "--plateau-min-delta",
+        type=float,
+        default=DEFAULT_PLATEAU_MIN_DELTA_PINBALL,
+        help="StopOnPlateau min_delta on sales-scale Pinball Loss (default: 0.05).",
     )
     parser.add_argument(
         "--pred-path",
@@ -1144,5 +1692,10 @@ if __name__ == "__main__":
             pred_path=args.pred_path,
             metrics_path=args.metrics_path,
             tuning_dir=args.tuning_dir,
+            if_tuning_path=args.if_tuning_path,
             n_trials_override=args.trials,
+            resume=args.resume,
+            dry_run=args.dry_run,
+            plateau_patience=args.plateau_patience,
+            plateau_min_delta=args.plateau_min_delta,
         )
