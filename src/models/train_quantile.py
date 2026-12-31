@@ -910,6 +910,8 @@ def run_quantile_training_v41(
         == pd.to_datetime(shared_base_v2["date"]).to_numpy()
     ).all()
     is_missing_arr = df_sorted["is_missing_day"].fillna(False).to_numpy(dtype=bool)
+    del df_sorted
+    gc.collect()
     core_arr = shared_base_v2["family"].isin(core_set).to_numpy(dtype=bool)
     dates_arr = pd.to_datetime(shared_base_v2["date"]).dt.normalize()
 
@@ -1040,6 +1042,22 @@ def run_quantile_training_v41(
                 flush=True,
             )
         elif remaining > 0:
+            if len(study.trials) == 0:
+                study.enqueue_trial(
+                    {
+                        "learning_rate": 0.05,
+                        "num_leaves": 63,
+                        "max_depth": -1,
+                        "min_child_samples": 50,
+                        "subsample": 0.8,
+                        "colsample_bytree": 0.8,
+                        "reg_alpha": 0.1,
+                        "reg_lambda": 1.0,
+                        "min_split_gain": 0.0,
+                        "cat_smooth": 10.0,
+                    },
+                    user_attrs={"enqueued_label": "default_baseline"},
+                )
             if resume and existing_done > 0:
                 print(
                     f"  [{model_name}] Resuming from {existing_done}/{n_trials} trials "
