@@ -10,3 +10,6 @@ __pycache__/
 /data/
 *.duckdb
 *.duckdb.wal
+
+# Gói dữ liệu để chạy website, gửi riêng cho nhóm
+du_lieu_web.zip

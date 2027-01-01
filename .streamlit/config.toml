@@ -1,12 +1,30 @@
+[client]
+toolbarMode = "viewer"
+
 [theme]
 base = "light"
-primaryColor = "#1f6f63"
+primaryColor = "#171717"
 backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f7f8f8"
-textColor = "#202524"
+secondaryBackgroundColor = "#f5f5f5"
+textColor = "#171717"
+linkColor = "#3f62a7"
+borderColor = "#e5e5e5"
+font = "Arial, sans-serif"
+headingFont = "Arial, sans-serif"
+baseFontSize = 15
+headingFontWeights = [700, 700, 700]
+baseRadius = "6px"
+buttonRadius = "6px"
+showWidgetBorder = true
 showSidebarBorder = true
+dataframeBorderColor = "#e5e5e5"
+dataframeHeaderBackgroundColor = "#ffffff"
+blueBackgroundColor = "#f5f5f5"
+blueTextColor = "#171717"
 
 [theme.sidebar]
-backgroundColor = "#f7f8f8"
-secondaryBackgroundColor = "#e7ebea"
-textColor = "#202524"
+backgroundColor = "#171717"
+secondaryBackgroundColor = "#2a2a2a"
+textColor = "#e5e5e5"
+primaryColor = "#5b80c8"
+borderColor = "#4a4a4a"

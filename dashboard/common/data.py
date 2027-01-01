@@ -75,7 +75,7 @@ def build_filtered_query(source, start, end, stores, groups):
 
 def warehouse():
     if not DB.is_file():
-        st.error("Thiếu kho dữ liệu. Hãy chạy pipeline đến DE-07.")
+        st.error("Thiếu kho dữ liệu. Hãy chạy bước dựng kho DuckDB trước.")
         st.stop()
     return str(DB.resolve()), DB.stat().st_mtime_ns
 

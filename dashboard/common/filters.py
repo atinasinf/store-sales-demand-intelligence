@@ -1,17 +1,14 @@
 import streamlit as st
 
 from .data import load_filter_metadata, warehouse
+from .families import with_code
 
 
 def reset_filters():
-    for key in (
-        "ss_filters",
-        "history_dates",
-        "history_stores",
-        "history_groups",
-        "history_padding",
-    ):
-        st.session_state.pop(key, None)
+    """Đổi khóa để trình duyệt vẽ ô lọc mới. Giữ khóa cũ thì ô vẫn hiện lựa chọn trước đó."""
+    state = st.session_state
+    state.pop("ss_filters", None)
+    state.ss_filter_round = state.get("ss_filter_round", 0) + 1
 
 
 def history_filters():
@@ -27,6 +24,7 @@ def history_filters():
     dates = saved.get("dates", bounds)
     if not bounds[0] <= dates[0] <= dates[-1] <= bounds[1]:
         dates = bounds
+    suffix = state.get("ss_filter_round", 0)
     with st.sidebar:
         st.divider()
         st.markdown("**Bộ lọc lịch sử**")
@@ -36,7 +34,7 @@ def history_filters():
             min_value=bounds[0],
             max_value=bounds[1],
             format="DD/MM/YYYY",
-            key="history_dates",
+            key=f"history_dates_{suffix}",
         )
         stores = st.multiselect(
             "Cửa hàng",
@@ -44,19 +42,20 @@ def history_filters():
             format_func=labels.get,
             default=[v for v in saved.get("stores", []) if v in labels],
             placeholder=f"Tất cả {len(labels)} cửa hàng",
-            key="history_stores",
+            key=f"history_stores_{suffix}",
         )
         groups = st.multiselect(
             "Ngành hàng",
             families,
+            format_func=with_code,
             default=[v for v in saved.get("groups", []) if v in families],
             placeholder=f"Tất cả {len(families)} ngành",
-            key="history_groups",
+            key=f"history_groups_{suffix}",
         )
         padding = st.checkbox(
             "Hiển thị thông tin ngày bù lịch",
             saved.get("padding", False),
-            key="history_padding",
+            key=f"history_padding_{suffix}",
         )
         st.button(
             "Đặt lại bộ lọc",

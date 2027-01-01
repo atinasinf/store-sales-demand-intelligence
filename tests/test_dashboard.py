@@ -47,7 +47,7 @@ def app():
 
 def test_navigation_and_history(app):
     assert check(app)[1:] == ["54", "33", "1.684"]
-    assert len(app.sidebar.get("page_link")) == 4
+    assert len(app.sidebar.get("page_link")) == 6
     assert switch(app, OVERVIEW)[3] == "20,37%"
     start = perf_counter()
     result = select(app, "2017-07-01", "2017-07-31", [], [])
