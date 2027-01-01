@@ -1,27 +1,142 @@
-[data-testid="stSidebarUserContent"] {padding: 1.1rem 1rem 2rem}
-[data-testid="stSidebar"] h3 {padding: 0 .6rem 1rem; font-size: 1.2rem}
-[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .45rem}
-[data-testid="stMainBlockContainer"] {max-width: 1160px; padding: 3.5rem 4% 4rem}
-[data-testid="stPageLink-NavLink"] {border-radius: 12px; padding: .65rem .8rem}
-[data-testid="stPageLink-NavLink"][aria-current="page"] {background: #e7ebea}
-[data-testid="stPageLink"] p {font-weight: 500}
-h1 {letter-spacing: -.045em; font-size: clamp(1.75rem, 3vw, 2.35rem)!important; padding-bottom: 0!important}
-h3 {letter-spacing: -.025em; font-size: 1.1rem!important}
-[data-testid="stMetric"] {
-    border: 1px solid #e6e9e8;
-    border-radius: 18px;
-    padding: 1rem 1.15rem;
-    box-shadow: 0 2px 5px #162b2505;
-}
-[data-testid="stMetricValue"] {font-size: clamp(1.2rem, 1.8vw, 1.65rem); letter-spacing: -.035em}
-[data-testid="stMetricValue"] > div {white-space: normal; overflow-wrap: anywhere}
-[data-testid="stMetricLabel"] p, [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {color: #535e5b!important; opacity: 1!important}
-[data-testid="stBaseButton-secondary"] {border-radius: 24px}
+/* Ba lớp nền: menu đen, đầu trang trắng, thân xám. Mỗi mục trong thân là một ô trắng có dải tiêu đề.
+   Một màu nhấn #3f62a7. Màu của biểu đồ nằm ở common/look.py. */
+
+/* Khung trang */
+[data-testid="stSidebarUserContent"] {padding: 1.4rem .9rem 2rem}
+[data-testid="stSidebar"] h3 {padding: 0 .6rem 1.1rem; font-size: 1.05rem!important; letter-spacing: -.01em}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .15rem}
+[data-testid="stSidebar"] [data-testid="stHeading"] {margin-bottom: .7rem}
+[data-testid="stSidebar"] [data-testid="stElementContainer"]:has([data-testid="stSelectbox"], [data-testid="stMultiSelect"], [data-testid="stDateInput"]) {margin-top: .5rem}
+[data-testid="stSidebar"] [data-testid="stCheckbox"] {margin: .5rem 0}
+[data-testid="stMain"] :is([data-testid="stSelectbox"], [data-testid="stMultiSelect"]) [role="group"] {background: #fff; border-color: #c9c9c9}
+[data-testid="stSidebar"] [data-testid="stCheckbox"] label > div:first-of-type {border-color: #a3a3a3}
+[data-testid="stMainBlockContainer"] {max-width: 1080px; padding: 0 4% 4rem}
+[data-testid="stApp"], [data-testid="stMain"] {background: #f1f1f1}
+[data-testid="stHeader"] {background: none}
 [data-testid="stToolbar"] {right: .8rem}
+h1 {letter-spacing: -.03em; line-height: 1.15!important; font-size: clamp(1.8rem, 3vw, 2.25rem)!important; padding-bottom: .2rem!important}
+[data-testid="stMain"] h3 {letter-spacing: -.01em; font-size: 1.12rem!important; padding: 0!important}
+[data-testid="stMain"] p, [data-testid="stMain"] li {line-height: 1.6}
+
+/* Đầu trang: dải trắng chạy hết chiều ngang */
+.st-key-page_head {background: #fff; padding: 3.6rem 0 1.5rem; margin-bottom: .6rem; box-shadow: 0 0 0 100vmax #fff; clip-path: inset(0 -100vmax)}
+
+/* Ô cho từng mục */
+[class*="st-key-card_"] {background: #fff; border: 1px solid #dcdcdc; border-radius: 8px; padding: 1.25rem 1.5rem 1.4rem; overflow: hidden}
+[class*="st-key-card_"] > [data-testid="stElementContainer"]:first-child:has([data-testid="stHeading"]) {
+    background: #f7f7f7; border-bottom: 1px solid #dcdcdc; margin: -1.25rem -1.5rem .2rem; padding: .7rem 1.5rem 1.7rem; width: auto; max-width: none; align-self: stretch;
+}
+.st-key-controls {background: #f7f7f7; border-bottom: 1px solid #dcdcdc}
+[data-testid="stLayoutWrapper"]:has(> .st-key-controls) {margin: -1.25rem -1.5rem .2rem; width: auto; max-width: none; align-self: stretch}
+.st-key-controls {padding: .9rem 1.5rem 1rem}
+
+/* Phần nhỏ trong ô: nền xám, không viền */
+[class*="st-key-tile_"],
+[class*="st-key-card_"] [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] :is([data-testid="stMetric"], .summary)) > [data-testid="stColumn"] {background: #f5f5f5; border-radius: 6px; padding: .9rem 1.1rem 1rem}
+[data-testid="stColumn"]:has([class*="st-key-tile_"]) :is([data-testid="stVerticalBlock"], [data-testid="stLayoutWrapper"]) {height: 100%}
+
+/* Thẻ con ở trang Kết quả */
+[data-testid="stTabs"] [role="tablist"] {background: #fff; border: 1px solid #dcdcdc; border-radius: 8px; padding: 0 1.5rem; gap: 1.6rem}
+[data-testid="stTabs"] [role="tab"] {height: 3rem}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] p {font-weight: 700}
+
+/* Menu */
+[data-testid="stPageLink-NavLink"] {border-radius: 6px; padding: .42rem .6rem}
+[data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] p {color: #c4c4c4}
+[data-testid="stSidebar"] .st-key-nav_current [data-testid="stPageLink-NavLink"] {background: #fff}
+[data-testid="stSidebar"] .st-key-nav_current [data-testid="stPageLink-NavLink"] p {color: #171717; font-weight: 700}
+
+/* Hàng số: chỉ dùng khoảng trống */
+[data-testid="stMetricLabel"] p {font-size: .88rem}
+[data-testid="stMetricValue"] {font-size: clamp(1.35rem, 2.2vw, 1.85rem); font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums}
+[data-testid="stMetricValue"] > div {white-space: normal; overflow-wrap: anywhere}
+[data-testid="stMetricLabel"] p, [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p, [data-testid="stCaptionContainer"] li {color: #5f5f5f!important; opacity: 1!important}
+
+/* Bảng: chỉ kẻ ngang */
+[data-testid="stMarkdownContainer"] table {width: 100%; border: 0; border-collapse: collapse; font-size: .95rem; font-variant-numeric: tabular-nums}
+[data-testid="stMarkdownContainer"] :is(thead, tbody, tr) {border: 0!important}
+[data-testid="stMarkdownContainer"] th {border: 0!important; border-bottom: 1px solid #171717!important; padding: .5rem .8rem .5rem 0!important; font-size: .86rem; font-weight: 400; color: #5f5f5f!important; background: none!important}
+[data-testid="stMarkdownContainer"] td {border: 0!important; border-bottom: 1px solid #ededed!important; padding: .6rem .8rem .6rem 0!important}
+[data-testid="stMarkdownContainer"] tr > :last-child {padding-right: 0!important}
+
+/* Mục xem thêm: một ô riêng, cùng kiểu dải tiêu đề */
+[data-testid="stExpander"] details {background: #fff; border: 1px solid #dcdcdc; border-radius: 8px; overflow: hidden}
+[data-testid="stExpander"] summary {padding: .75rem 1.5rem; border-radius: 0; background: #f7f7f7!important}
+[data-testid="stExpander"] details[open] > summary {border-bottom: 1px solid #dcdcdc}
+[data-testid="stExpander"] summary:hover p {color: #3f62a7}
+[data-testid="stExpander"] [data-testid="stExpanderDetails"] {padding: 1.2rem 1.5rem 1.4rem}
+
+/* Chữ */
+.lead {font-size: 1.12rem; line-height: 1.6; max-width: 46rem; margin: .5rem 0 .4rem; color: #404040}
+.presenter-cue {background: #fff; border: 1px dashed #a3a3a3; border-radius: 8px; padding: .9rem 1.1rem; margin: .4rem 0; font-size: .95rem; line-height: 1.5}
+.presenter-cue ul {margin: .3rem 0 0 1.1rem; padding: 0}
+.presenter-cue li {margin-bottom: .35rem}
+
+/* Danh sách trang ở trang Bài toán */
+[class*="st-key-path_"] {border-top: 1px solid #e5e5e5; padding: .45rem 0}
+[class*="st-key-path_"] [data-testid="stPageLink-NavLink"] {padding-left: 0; background: none}
+[class*="st-key-path_"] [data-testid="stPageLink-NavLink"] p {color: #171717; font-weight: 700}
+[class*="st-key-path_"] [data-testid="stPageLink-NavLink"]:hover p {color: #3f62a7}
+
+/* Thanh ảnh hưởng ở trang Kết quả */
+.shap-title {font-weight: 700; margin: 1.2rem 0 .3rem}
+.shap-row {display: grid; grid-template-columns: minmax(0, 1.3fr) 1fr; gap: .8rem; align-items: center; padding: .5rem 0; border-bottom: 1px solid #ededed}
+.shap-name {font-size: .95rem; line-height: 1.35}
+.shap-name span {display: block; font-size: .85rem; color: #5f5f5f}
+.shap-fill {height: 8px}
+.shap-fill.up {background: #3f62a7}
+.shap-fill.down {background: #a3a3a3}
+
 @media (max-width: 760px) {
-    [data-testid="stMainBlockContainer"] {padding: 3.5rem 1rem 2rem}
-    [data-testid="stMetric"] {padding: .8rem}
+    [data-testid="stMainBlockContainer"] {padding: 0 1rem 2rem}
     [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) > [data-testid="stColumn"] {
         flex: 1 1 42%; min-width: 42%;
     }
 }
+
+/* Câu kết luận đầu trang */
+.answer {margin: .5rem 0 0; font-size: 1.4rem; font-weight: 700; letter-spacing: -.015em; line-height: 1.4; text-wrap: pretty}
+
+/* Trang đặt hàng: lịch hết hàng */
+.st-key-stock_calendar {gap: 0}
+[class*="st-key-calendar_row_"] {border-top: 1px solid #ededed; padding: .5rem 0 .4rem}
+.st-key-stock_calendar label p {font-size: 1.05rem; font-weight: 700}
+.st-key-stock_calendar [data-testid="stTextInputRootElement"] {background: #fff; border-color: #a3a3a3; height: 2.25rem}
+.st-key-stock_calendar [data-testid="stTextInputRootElement"]:focus-within {border-color: #3f62a7}
+.st-key-stock_calendar input {background: #fff; text-align: right; font-variant-numeric: tabular-nums}
+.st-key-stock_calendar [data-testid="InputInstructions"] {display: none}
+.calendar-head {font-size: .88rem; color: #5f5f5f; padding-bottom: .4rem}
+.calendar-head.right {text-align: right}
+.days {display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); column-gap: 4px}
+.dates {font-size: .82rem; line-height: 1.25; color: #5f5f5f; text-align: center; padding-bottom: .4rem}
+.dates .weekend {color: #171717; font-weight: 700}
+.bars {height: 68px}
+.day {position: relative; height: 68px; display: flex; align-items: flex-end}
+.day.after {opacity: .3}
+.day.edge::after {content: ""; position: absolute; top: 0; bottom: 0; right: -3px; width: 2px; background: #171717}
+.bar {width: 100%; display: flex; align-items: flex-end; border: 1px solid #3f62a7}
+.fill {width: 100%; background: #3f62a7}
+.to-order {text-align: right; font-variant-numeric: tabular-nums}
+.to-order strong {display: block; font-size: 1.65rem; letter-spacing: -.02em; line-height: 1.15; color: #171717}
+.to-order.none strong {color: #5f5f5f; font-weight: 400}
+.to-order span {font-size: .88rem; color: #5f5f5f}
+.calendar-key {display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; border-top: 1px solid #e5e5e5; padding-top: .6rem; font-size: .88rem; color: #5f5f5f}
+.calendar-key span {display: flex; align-items: center; gap: .45rem}
+.calendar-key i {width: 14px; height: 14px; border: 1px solid #3f62a7}
+.calendar-key i.full {background: #3f62a7}
+.calendar-key i.line {width: 2px; height: 16px; border: 0; background: #171717}
+
+/* Trang Bài toán: câu hỏi chính */
+.st-key-main_question {max-width: 52rem}
+.st-key-main_question p {font-size: 1.15rem; line-height: 1.55}
+
+/* Trang Bài toán: mỗi câu hỏi kèm trang trả lời */
+[class*="st-key-question_"] {border-top: 1px solid #ededed; padding: .7rem 0 .2rem}
+[class*="st-key-question_"] [data-testid="stVerticalBlock"] {gap: 0}
+[class*="st-key-question_"] [data-testid="stPageLink-NavLink"] {padding: .1rem 0; background: none}
+[class*="st-key-question_"] [data-testid="stPageLink-NavLink"] p {color: #3f62a7; font-size: .95rem}
+[class*="st-key-question_"] [data-testid="stPageLink-NavLink"]:hover p {text-decoration: underline}
+
+/* Trang Bài toán: tóm tắt hai cột */
+.summary strong {display: block; line-height: 1.45; margin: 0 0 .45rem; max-width: 30rem}
+.summary p {margin: 0; font-size: .98rem; line-height: 1.6; max-width: 30rem; color: #404040}
